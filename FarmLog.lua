@@ -2,7 +2,8 @@
 local VERSION_INT = 1.2500
 local ADDON_NAME = "FarmLog"
 local CREDITS = "by |cffb266ffKof|r @ |cffff2222Firemaw|r (era)"
-local MAX_AH_RETRY = 0
+local MAX_AH_RETRY = 10
+local AH_RETRY_DELAY = 0.5
 
 local L = FarmLog_BuildLocalization()
 local UNKNOWN_MOBNAME = L["Unknown"]
@@ -282,10 +283,14 @@ local ahScanRequested = false
 local ahScanIndex = 0
 local ahScanItems = 0
 local ahScanBadItems = 0
+local ahScanBadIndexes = {}
+local ahScanRetryCount = 0
+local ahScanRetrying = false
+local ahScanRetryItems = nil
+local ahScanNextRetry = 0
 local ahScanning = false
 local ahScanResultsShown = 0
 local ahScanResultsTotal = 0
-local ahScanPauseTime = 0
 local sessionSearchResult = nil 
 local addonLoadedTime = nil
 local blSeen = nil
@@ -2632,7 +2637,7 @@ end
 -- Auction House Scan --------------------------------------------------------------------------
 
 function FarmLog:ScanAuctionHouse()
-	canQuery, canMassQuery = CanSendAuctionQuery("list")
+	local canQuery, canMassQuery = CanSendAuctionQuery("list")
 	if not canMassQuery then 
 		out("|cffff4444Can't mass scan yet. You can do this once in 15 minutes.")
 		return 
@@ -2658,52 +2663,69 @@ function FarmLog:PrepareAuctionHouseResults()
 	ahScanIndex = 1
 	ahScanItems = 0
 	ahScanBadItems = 0
+	ahScanBadIndexes = {}
+	ahScanRetryCount = 0
+	ahScanRetrying = false
+	ahScanRetryItems = nil
+	ahScanNextRetry = 0
 	FLogGlobalVars.ahScan[REALM] = {}
 	out("Scanning "..ahScanResultsShown.." Auction House results...")
 end 
 
-function FarmLog:AnalyzeAuctionHouseResults()
-	if ahScanResultsShown > 0 and ahScanIndex < ahScanResultsShown then
-		local x = ahScanIndex
-		local tries = 0
-		while x <= ahScanResultsShown do
-			local 	name, texture, count, quality, canUse, level, unknown1, minBid, minIncrement, buyoutPrice, bidAmount, 
-					highestBidder, unknown2, owner, unknown3, sold, unknown4 = GetAuctionItemInfo( "list", x )
-			local 	link = GetAuctionItemLink( "list", x )
-			
-			if name == nil or name == "" or link == nil then
-				-- debug(" scan -- bad item " .. x .. " link " .. tostring(link) .. " name ".. tostring(name))
-				if tries < MAX_AH_RETRY then 
-					x = x - 1
-					tries = tries + 1
-				else 
-					ahScanBadItems = ahScanBadItems + 1 -- removed items?? no idea why some are missing
-				end 
-			else
-				tries = 0
-				ahScanItems = ahScanItems + 1
-				-- ignore items without buyout
-				if buyoutPrice and buyoutPrice > 0 and quality >= FLogGlobalVars.ahMinQuality then 
-					link = normalizeLink(link)
-					local price = GetAHScanPrice(link)
-					-- debug(" scan -- link "..link.."  buyoutPrice "..tostring(buyoutPrice))
-					if not price or price > buyoutPrice then 
-						SetAHScanPrice(link, buyoutPrice)
-					end 
-				end 
-			end  
-
-			-- analyze fast scan data in chunks so as not to cause client to timeout?
-			if ( x % AH_SCAN_CHUNKS ) == 0 and x < ahScanResultsShown then
-				ahScanIndex = x + 1
-				ahScanPauseTime = time()
-				out('Processed '..x..' / '..ahScanResultsShown..'...')
-				return
-			end
-			x = x + 1
+-- Only write prices and count the row once all required auction data is ready.
+local function ScanAuctionHouseItem(x)
+	local name, _, _, quality, _, _, _, _, _, buyoutPrice = GetAuctionItemInfo("list", x)
+	local link = GetAuctionItemLink("list", x)
+	if name == nil or name == "" or not (link and string.match(link, "|Hitem:([^|]+)|h"))
+		or quality == nil or buyoutPrice == nil then
+		ahScanBadItems = ahScanBadItems + 1
+		table.insert(ahScanBadIndexes, x)
+		return
+	end
+	ahScanItems = ahScanItems + 1
+	-- Ignore auctions without buyout and items below the configured quality.
+	if buyoutPrice > 0 and quality >= FLogGlobalVars.ahMinQuality then
+		link = normalizeLink(link)
+		local price = GetAHScanPrice(link)
+		if not price or price > buyoutPrice then
+			SetAHScanPrice(link, buyoutPrice)
 		end
 	end
+end
+
+function FarmLog:AnalyzeAuctionHouseResults()
+	if not ahScanning then return end
+	if ahScanRetrying then
+		if GetTime() < ahScanNextRetry then return end
+		if not ahScanRetryItems then
+			ahScanRetryCount = ahScanRetryCount + 1
+			out('Reprocessing '..ahScanBadItems..' bad items (attempt '..ahScanRetryCount..' / '..MAX_AH_RETRY..')')
+			ahScanRetryItems = ahScanBadIndexes
+			ahScanBadIndexes = {}
+			ahScanBadItems = 0
+			ahScanIndex = 1
+		end
+	end
+	local results = ahScanRetrying and #ahScanRetryItems or ahScanResultsShown
+	local lastIndex = math.min(ahScanIndex + AH_SCAN_CHUNKS - 1, results)
+	for i = ahScanIndex, lastIndex do
+		ScanAuctionHouseItem(ahScanRetrying and ahScanRetryItems[i] or i)
+	end
+	ahScanIndex = lastIndex + 1
+	if ahScanIndex <= results then
+		out('Processed '..lastIndex..' / '..results..'...')
+		return
+	end
+	ahScanRetryItems = nil
+	if ahScanBadItems > 0 and ahScanRetryCount < MAX_AH_RETRY then
+		ahScanRetrying = true
+		ahScanNextRetry = GetTime() + AH_RETRY_DELAY
+		return
+	end
 	ahScanning = false 
+	if ahScanBadItems > 0 then
+		out('|cffff3333Warning:|r '..ahScanBadItems..' auction rows could not be loaded and were omitted. Run another scan to retry.')
+	end
 	out('Scanned price for '..ahScanItems..' items.')
 	FarmLog_MainWindow:RecalcTotals()
 end

@@ -38,6 +38,7 @@ FarmLog now tracks Black Lotus picking and shows respawn timers! (need DBM addon
 * `/fl r` - reset log
 * `/fl s` - shows log
 * `/fl set <ITEMLINK> <GOLDVALUE>` - sets AH value of an item, in gold
+* `/fl ah` - scan current AH prices with the auction house open. Incomplete auction rows are retried up to 10 times, half a second apart; any rows still unavailable are reported and omitted.
 
 ### Sessions 
 Many times you pause your farming to do something else in game, like doing an instance and afterwards continue to farm herbs. So you want to know how much herb farming yields and how much the instance run has yielded, but these are two different sessions! That's why you can name sessions and switch between them according to what you're doing. 

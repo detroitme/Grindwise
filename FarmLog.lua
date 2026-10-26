@@ -2390,6 +2390,14 @@ end
 function FarmLog:OnAddonLoaded()
 	out("|cffffbb00v"..tostring(VERSION).."|r "..CREDITS..", "..L["loaded-welcome"]);
 
+	C_Timer.After(5, function()
+		local isLoaded = (C_AddOns and C_AddOns.IsAddOnLoaded) or IsAddOnLoaded
+		if not FLogVars.quickAurasRecommended and not isLoaded("QuickAuras") then
+			out(string.format(L["quickauras-recommend"], CREDITS))
+			FLogVars.quickAurasRecommended = true
+		end
+	end)
+
 	FarmLog:Migrate()	
 
 	if not FLogGlobalVars.ahScan[REALM] then FLogGlobalVars.ahScan[REALM] = {} end 

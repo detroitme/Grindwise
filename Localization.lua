@@ -41,6 +41,7 @@ function FarmLog_BuildLocalization(context)
     L["Help"] = "O = Show Options|n? = Show Help|nX = Close Frame|n|n- Mouseover a row to highlight and to show Item-Tooltip|n- Shift-Click to copy the ItemLink into the Chatframe-EditBox|n- Alt-Click to to edit the owner of selected Item(s)|n|nReport = Report current FLogSVDrops|nReset = Reset the current FLogSVDrops";
     L["tooltip"] = "Show Item-Tolltip";
     L["loaded-welcome"] = "type |cff00ff00/fl|r for options, right click minimap icon to resume/pause a farm session, |cff00ff00/fl help|r for more commands";
+    L["quickauras-recommend"] = "|cffffbb00Recommended:|r |cff00ccffQuickAuras|r %s - lightweight replacement for common WeakAuras (swing timers, cooldowns, missing buffs, reminders, raid bars and more) at a fraction of the CPU/FPS cost";
     L["window-title"] = "Session Yield";
     L["clear-session-title"] = "Clear Session"
     L["clear-session-question"] = "Clear current session's data?";	

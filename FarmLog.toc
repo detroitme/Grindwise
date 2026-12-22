@@ -1,15 +1,11 @@
-﻿## Interface: 90207
-## Interface-Retail: 100107
-## Interface-Classic: 11507
-## Interface-BCC: 20504
-## Interface-Wrath: 30402
-## Title: FarmLog
+﻿## Interface: 16001
+## Title: Grindwise
 ## Notes: Logs loot, monster kills, honor and instances. Know exactly what your farm session has yielded.
-## Author: Kof @Firemaw (era)
+## Author: detroit
 ## Version: v1.26
 ## SavedVariables: FLogGlobalVars
 ## SavedVariablesPerCharacter: FLogVars
-## OptionalDeps: Ace3, LibSharedMedia-3.0
+## OptionalDeps: Ace3, LibSharedMedia-3.0, TradeSkillMaster, Auctionator
 #@no-lib-strip@
 Libs\libs.xml
 #@end-no-lib-strip@

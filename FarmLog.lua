@@ -1,14 +1,45 @@
-﻿local VERSION = "1.25"
-local VERSION_INT = 1.2500
-local ADDON_NAME = "FarmLog"
-local CREDITS = "by |cffb266ffKof|r @ |cffff2222Firemaw|r (era)"
+local VERSION = "1.26"
+local VERSION_INT = 1.2600
+local ADDON_NAME = "FarmLog" -- folder name, the game identifies the addon by it: do not change
+local DISPLAY_NAME = "Grindwise"
+local CREDITS = "by |cffb266ffdetroit|r"
 local MAX_AH_RETRY = 10
 local AH_RETRY_DELAY = 0.5
+
+-- WoW Forever compatibility ------------------------------------------------------------------
+-- Forever (Interface 16001) runs the modern retail client on the Vanilla world: many old
+-- global APIs are gone (GetItemInfo, GetSpellInfo, GetCoinTextureString, GetSkillLineInfo,
+-- the old auction API), the combat log is closed to addons, and some values (GUIDs, names,
+-- chat text) can be "secret": readable for display only, unusable as table keys or in comparisons.
+local IS_FOREVER = WOW_PROJECT_CAMELOT ~= nil and WOW_PROJECT_ID == WOW_PROJECT_CAMELOT
+local issecretvalue = issecretvalue or function() return false end
+-- The value itself, or nil when the client keeps it secret.
+local function readable(v)
+	if v == nil or issecretvalue(v) then return nil end
+	return v
+end
+local GetItemInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+local GetCoinTextureString = (C_CurrencyInfo and C_CurrencyInfo.GetCoinTextureString) or GetCoinTextureString
+local function GetSpellName(spellId)
+	if C_Spell and C_Spell.GetSpellName then return C_Spell.GetSpellName(spellId) end
+	return GetSpellInfo and (GetSpellInfo(spellId)) or nil
+end
+local function unitGUID(unit) return readable(UnitGUID(unit)) end
+local function unitName(unit) return readable((UnitName(unit))) end
+local function unitFlag(fn, ...) return readable(fn(...)) == true end
+FarmLog.IsForever = IS_FOREVER
+FarmLog.readable = readable
 
 local L = FarmLog_BuildLocalization()
 local UNKNOWN_MOBNAME = L["Unknown"]
 local CONSUMES_MOBNAME = L["Consumes"]
-local REALM = GetRealmName()
+-- Forever no longer tells addons the realm name (GetRealmName() returns ""), and character
+-- names are unique per region, so per-realm data (AH prices, Black Lotus timers) is kept per region.
+local REALM = readable(GetRealmName()) or ""
+if IS_FOREVER or REALM == "" then
+	local region = GetCurrentRegionName and readable(GetCurrentRegionName()) or nil
+	REALM = "Forever" .. ((region and region ~= "") and (" " .. region) or "")
+end
 
 local SharedMedia = LibStub:GetLibrary ("LibSharedMedia-3.0")
 local DEFAULT_FONT_NAME = SharedMedia.MediaTable.font[SharedMedia.DefaultMedia.font]
@@ -26,6 +57,7 @@ local DROP_META_INDEX_COUNT =  1
 local DROP_META_INDEX_VALUE =  2
 local DROP_META_INDEX_VALUE_EACH =  3
 local DROP_META_INDEX_VALUE_TYPE =  4
+local DROP_META_INDEX_TIMES =  5 -- how many times it dropped (a stack of 5 is one drop); nil in data older than this field
 
 local BG_INSTANCE_NAMES = {
 	["Warsong Gulch"] = true,
@@ -105,7 +137,13 @@ TEXT_COLOR[L["Manual"]] = TEXT_COLOR["manual"]
 TEXT_COLOR[CONSUMES_MOBNAME] = TEXT_COLOR["consumes"]
 
 local TITLE_COLOR = "|cff4CB4ff"
-local SPELL_HERBING = 2366
+-- Herb Gathering has one spell per rank: every rank must be known, or the herbs land in Unknown
+local SPELL_HERBING = {
+	[2366] = true, -- Apprentice
+	[2368] = true, -- Journeyman
+	[3570] = true, -- Expert
+	[11993] = true, -- Artisan
+}
 local SPELL_MINING = {
 	[2575] = true,  -- Apprentice
 	[3564] = true, -- Expert
@@ -118,7 +156,7 @@ local SPELL_FISHING = {
 	[7732] = true,
 	[18248] = true,
 }
-local SPELL_FISHING_NAME = GetSpellInfo(7620)
+local SPELL_FISHING_NAME = GetSpellName(7620)
 local SPELL_OPEN = 3365
 local SPELL_OPEN_NOTEXT = 22810
 local SPELL_LOCKPICK = 1804
@@ -136,7 +174,7 @@ local SKILL_LOOTWINDOW_OPEN_TIMEOUT = { -- trade skill takes a few sec to cast
 }
 local MINE_COUNT_COOLDOWN = 20
 
-local SKILL_HERB_TEXT = (string.gsub((GetSpellInfo(9134)),"%A",""))
+local SKILL_HERB_TEXT = (string.gsub(GetSpellName(9134) or L["Herbalism"], "%A", ""))
 
 local PLAYER_WARN_COOLDOWN = 60
 local BL_SEEN_TIMEOUT = 20 * 60
@@ -250,6 +288,8 @@ local function emptySession()
 		consumes = {},
 		rep = {},
 		gold = 0,
+		questGold = 0, -- quest rewards, also counted in gold
+		mobKills = 0,
 		vendor = 0,
 		ah = 0,
 		xp = 0,
@@ -307,7 +347,7 @@ local lastMiningTime = 0
 lastLootedMobs = {}
 
 local function out(text)
-	print(" |cffff8800<|cffffbb00FarmLog|cffff8800>|r "..text)
+	print(" |cffff8800<|cffffbb00Grindwise|cffff8800>|r "..text)
 end 
 
 local function debug(text)
@@ -377,6 +417,21 @@ local function GetShortCoinTextureString(money)
 	return GetCoinTextureString(money, 12)
 end 
 
+-- Drop chance of an item: the times it dropped out of the kills (or gathers) of its source.
+-- Returns the short text for the row and the line for the tooltip, or nil when unknown
+-- (no kill count, or data saved before drops were counted).
+local function FormatDropRate(times, kills)
+	if not times or not kills or kills <= 0 then return nil end
+	local percent = math.min(times / kills, 1) * 100 -- a kill can go uncounted (name not seen): never over 100%
+	local percentText
+	if percent >= 10 or percent == 0 then
+		percentText = string.format("%d%%", math.floor(percent + 0.5))
+	else
+		percentText = string.format("%.1f%%", percent)
+	end
+	return "|cff999999"..percentText.."|r", string.format(L["drop-rate-line"], percentText, times, kills)
+end
+
 local function SortMapKeys(db, byValue, descending, keyExtract, valueExtract, searchText)
 	local sorted = {}
 	local compareIndex = 2
@@ -432,11 +487,15 @@ function mergeDrops(a, b)
 			meta[DROP_META_INDEX_VALUE] or 0,
 			meta[DROP_META_INDEX_VALUE_EACH] or 0,
 			meta[DROP_META_INDEX_VALUE_TYPE] or VALUE_TYPE_VENDOR,
+			meta[DROP_META_INDEX_TIMES],
 		}
-		if b and b[link] then 
+		if b and b[link] then
 			newmeta[DROP_META_INDEX_COUNT] = newmeta[DROP_META_INDEX_COUNT] + (b[link][DROP_META_INDEX_COUNT] or 0)
 			newmeta[DROP_META_INDEX_VALUE] = newmeta[DROP_META_INDEX_VALUE] + (b[link][DROP_META_INDEX_VALUE] or 0)
-		end 
+			-- unknown (old data) on either side makes the total unknown rather than too low
+			local timesB = b[link][DROP_META_INDEX_TIMES]
+			newmeta[DROP_META_INDEX_TIMES] = newmeta[DROP_META_INDEX_TIMES] and timesB and (newmeta[DROP_META_INDEX_TIMES] + timesB) or nil
+		end
 		merged[link] = newmeta 
 	end 
 	-- add missing items from b that doesn't exist on a
@@ -798,6 +857,23 @@ local function IncreaseSessionVar(varName, incValue)
 	farm.current[varName] = (farm.current[varName] or 0) + incValue 
 end 
 
+-- number of items looted (all sources) in the current session, or in all sessions of the farm
+local function CountLootedItems(total)
+	local farm = FLogVars.farms[FLogVars.currentFarm]
+	if not farm then return 0 end
+	local count = 0
+	local function add(drops)
+		for _, items in pairs(drops or {}) do
+			for _, meta in pairs(items) do
+				count = count + (meta[DROP_META_INDEX_COUNT] or 0)
+			end
+		end
+	end
+	add(farm.current.drops)
+	if total then add(farm.past.drops) end
+	return count
+end
+
 local function IncreaseSessionDictVar(varName, entry, incValue)
 	local farm = FLogVars.farms[FLogVars.currentFarm]
 	if not farm then return nil end 
@@ -880,7 +956,8 @@ function FarmLog:ResumeSession()
 	FarmLog_MainWindow:RecalcTotals()
 	FarmLog_MainWindow:Refresh()
 	FarmLog_MainWindow:UpdateTitle()
-end 
+	FarmLog_HUD:Refresh()
+end
 
 function FarmLog:PauseSession(temporary)
 	if sessionStartTime then 
@@ -971,8 +1048,51 @@ function FarmLog:ClearSession(all)
 	FarmLog_MainWindow:Refresh()
 end
 
+-- Session history ---------------------------------------------------------------------------
+-- Starting a new session folds the current one into the farm's total ("past"); before that a
+-- snapshot of it is kept in farm.history (oldest first) so every session can still be seen.
+local MAX_FARM_HISTORY = 50
+
+local function copyDrops(drops)
+	local copy = {}
+	for mobName, items in pairs(drops or {}) do
+		copy[mobName] = {}
+		for itemLink, meta in pairs(items) do
+			copy[mobName][itemLink] = {meta[1], meta[2], meta[3], meta[4], meta[5]}
+		end
+	end
+	return copy
+end
+
+function FarmLog:ArchiveCurrentSession()
+	local farm = FLogVars.farms[FLogVars.currentFarm]
+	if not farm or not farm.current then return end
+	local s = farm.current
+	-- nothing happened: don't clutter the history
+	if (s.seconds or 0) < 1 and next(s.drops or {}) == nil and not isPositive(s.gold) then return end
+	local kills = 0
+	for _, count in pairs(s.kills or {}) do kills = kills + (tonumber(count) or 0) end
+	farm.history = farm.history or {}
+	tinsert(farm.history, {
+		ended = time(),
+		seconds = s.seconds or 0,
+		gold = s.gold or 0,
+		vendor = s.vendor or 0,
+		ah = s.ah or 0,
+		xp = s.xp or 0,
+		honor = s.honor or 0,
+		deaths = s.deaths or 0,
+		kills = kills,
+		drops = copyDrops(s.drops),
+	})
+	while #farm.history > MAX_FARM_HISTORY do
+		tremove(farm.history, 1)
+	end
+end
+
 function FarmLog:NewSession()
 	self:PauseSession(true)
+	self:ArchiveCurrentSession()
 	local newSession = emptySession()
 	local mergedSessions = {}
 	for key, _ in pairs(newSession) do 
@@ -982,8 +1102,12 @@ function FarmLog:NewSession()
 	end 	
 	SetFarmVar("past", mergedSessions)
 	SetFarmVar("current", newSession)
-	self:ResumeSession()
-	out("Started a new session")
+	-- the new session starts paused: logging begins when the player presses Start
+	self:PauseSession()
+	FarmLog_MainWindow:RecalcTotals()
+	FarmLog_MainWindow:Refresh()
+	if FarmLog_SessionsWindow:IsShown() then FarmLog_SessionsWindow:Refresh() end
+	out(L["new-session-started"])
 end 
 
 function FarmLog:ToggleLogging() 
@@ -1068,18 +1192,22 @@ local function HideRowsBeyond(j, container)
 	end 
 end
 
-local function SetItemTooltip(row, itemLink, text)
+local function SetItemTooltip(row, itemLink, text, extraLine)
 	row.root:SetScript("OnEnter", function(self)
 		FarmLog_MainWindow:MouseEnter()
 		self:SetBackdrop({bgFile = "Interface/Tooltips/UI-Tooltip-Background"})
 		self:SetBackdropColor(0.8,0.8,0.8,0.6)
 		if FLogVars.itemTooltip then
 			GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-			if itemLink then 
+			if itemLink then
 				GameTooltip:SetHyperlink(itemLink)
-			elseif text then 
+			elseif text then
 				GameTooltip:SetText(text)
-			end 					
+			end
+			if extraLine then
+				GameTooltip:AddLine(" ")
+				GameTooltip:AddLine(extraLine)
+			end
 			GameTooltip:Show()
 		end
 	end);
@@ -1122,34 +1250,99 @@ function FarmLog_MainWindow:MouseLeave()
 	mouseOnMainWindow = false
 end 
 
-function FarmLog_MainWindow:CreateRow(text, valueText)
-	local row = CreateRow_Text(self.rows[self.visibleRows], text, self)
+-- table layout: name | count | drop % | value, with a faint dashed line under each row
+local TABLE_VALUE_WIDTH = 66
+local TABLE_RATE_WIDTH = 38
+local TABLE_COUNT_WIDTH = 38
+local TABLE_DASH_LENGTH = 3
+local TABLE_DASH_STEP = 6
+local TABLE_DASH_COUNT = 150 -- enough for a 900px wide window
+local TABLE_DASH_ALPHA = 0.12
 
-	if not row.valueLabel then 
-		row.valueLabel = row.root:CreateFontString(nil, "ARTWORK", "ChatFontNormal")
+local function LayoutRowDashes(root, width)
+	local dashes = root.dashes
+	if not dashes then return end
+	width = width or root:GetWidth() or 0
+	for i, dash in ipairs(dashes) do
+		dash:SetShown((i - 1) * TABLE_DASH_STEP + TABLE_DASH_LENGTH <= width)
+	end
+end
+
+local function CreateRowColumn(root, width)
+	local label = root:CreateFontString(nil, "ARTWORK", "ChatFontNormal")
+	label:SetFont(FLogGlobalVars.fontName, 12)
+	label:SetTextColor(0.8, 0.8, 0.8, 1)
+	label:SetJustifyH("RIGHT")
+	label:SetWordWrap(false)
+	label:SetWidth(width)
+	return label
+end
+
+function FarmLog_MainWindow:CreateRow(text, valueText, countText, rateText)
+	local row = CreateRow_Text(self.rows[self.visibleRows], text, self)
+	local root = row.root
+
+	if not row.valueLabel then
+		row.valueLabel = root:CreateFontString(nil, "ARTWORK", "ChatFontNormal")
 		row.valueLabel:SetTextColor(0.8, 0.8, 0.8, 1)
 		row.valueLabel:SetPoint("RIGHT", 0, 0)
 		row.valueLabel:SetFont(FLogGlobalVars.fontName, 12)
-	end 
+	end
+	if not row.rateLabel then
+		row.rateLabel = CreateRowColumn(root, TABLE_RATE_WIDTH)
+		row.rateLabel:SetPoint("RIGHT", root, "RIGHT", -TABLE_VALUE_WIDTH, 0)
+		row.countLabel = CreateRowColumn(root, TABLE_COUNT_WIDTH)
+		row.countLabel:SetPoint("RIGHT", row.rateLabel, "LEFT", 0, 0)
+	end
+	if not root.dashes then
+		root.dashes = {}
+		for i = 1, TABLE_DASH_COUNT do
+			local dash = root:CreateTexture(nil, "BACKGROUND")
+			dash:SetColorTexture(1, 1, 1, TABLE_DASH_ALPHA)
+			dash:SetSize(TABLE_DASH_LENGTH, 1)
+			dash:SetPoint("BOTTOMLEFT", root, "BOTTOMLEFT", (i - 1) * TABLE_DASH_STEP, 0)
+			root.dashes[i] = dash
+		end
+		root:HookScript("OnSizeChanged", function(self, width) LayoutRowDashes(self, width) end)
+	end
+	LayoutRowDashes(root)
+
 	-- debug("FarmLog_MainWindow:CreateRow "..text..tostring(valueText))
 	row.valueLabel:SetText(valueText or "");
 	row.valueLabel:Show()
+	row.countLabel:SetText(countText or "")
+	row.rateLabel:SetText(rateText or "")
+
+	-- a table row's name stops before the columns, a long item name is cut there (the tooltip shows it whole);
+	-- plain rows (XP, reputation...) keep the whole width
+	row.label:ClearAllPoints()
+	row.label:SetPoint("LEFT")
+	row.label:SetWordWrap(false)
+	row.label:SetJustifyH("LEFT")
+	if countText or rateText then
+		row.label:SetPoint("RIGHT", row.countLabel, "LEFT", -4, 0)
+	elseif valueText then
+		row.label:SetPoint("RIGHT", row.valueLabel, "LEFT", -4, 0)
+	else
+		row.label:SetPoint("RIGHT", root, "RIGHT", 0, 0)
+	end
 
 	return row
 end
 
 
-function FarmLog_MainWindow:AddRow(text, valueText, quantity, color, valueColor) 
+function FarmLog_MainWindow:AddRow(text, valueText, quantity, color, valueColor, suffix)
 	self.visibleRows = self.visibleRows + 1
 	text = "|cff"..(color or "dddddd")..text.."|r"
-	if valueText and valueColor then 
+	if valueText and valueColor then
 		valueText = "|cff"..valueColor..valueText.."|r"
-	end 
-	if quantity and quantity > 1 then 
-		text = text.." x"..numberToString(quantity)
-	end 
-	return self:CreateRow(text, valueText)
-end 
+	end
+	local countText
+	if quantity and quantity > 1 then
+		countText = "x"..numberToString(quantity)
+	end
+	return self:CreateRow(text, valueText, countText, suffix)
+end
 
 function FarmLog_MainWindow:GetTitleText()
 	local text = FLogVars.currentFarm or ""
@@ -1163,8 +1356,24 @@ function FarmLog_MainWindow:GetTitleText()
 	return text
 end 
 
+-- Start / Pause button: shows what a click will do
+function FarmLog_MainWindow:UpdatePauseButton()
+	local btn = FarmLog_MainWindow_PauseButton
+	if not btn then return end
+	local running = FLogVars.enabled == true
+	btn.icon:SetTexture("Interface\\AddOns\\FarmLog\\assets\\" .. (running and "IconPause" or "IconPlay"))
+	btn.tooltipKey = running and "pause-session-help" or "start-session-help"
+	btn.accent = running and "pause" or "add"
+	local hovering = btn:IsMouseOver()
+	FarmLog_SetTextButtonBackdropColor(btn, hovering)
+	if hovering and GameTooltip:GetOwner() == btn then
+		GameTooltip:SetText(L[btn.tooltipKey])
+	end
+end
+
 function FarmLog_MainWindow:UpdateTitle()
-	if FLogVars.enabled then 
+	self:UpdatePauseButton()
+	if FLogVars.enabled then
 		FarmLog_MainWindow_Title_Text:SetTextColor(0, 1, 0, 1.0);
 	else 
 		FarmLog_MainWindow_Title_Text:SetTextColor(1, 1, 0, 1.0);
@@ -1241,13 +1450,30 @@ function FarmLog_MainWindow:Refresh()
 		if isPositive(ahProfit) then 
 			self:AddRow(L["Auction House"], GetShortCoinTextureString(ahProfit), nil, TEXT_COLOR["money"]) 
 		end 
-		if isPositive(goldProfit) then 
-			self:AddRow(L["Money"], GetShortCoinTextureString(goldProfit), nil, TEXT_COLOR["money"])
-		end 
-		if isPositive(vendorProfit) then 
-			self:AddRow(L["Vendor"], GetShortCoinTextureString(vendorProfit), nil, TEXT_COLOR["money"]) 
-		end 
-	end 
+		-- money is split into what was looted and what quests paid (together they are the old "Money")
+		local questGold = GetSessionVar("questGold", FLogVars.viewTotal) or 0
+		local cashGold = max(goldProfit - questGold, 0)
+		if isPositive(cashGold) then
+			self:AddRow(L["Gold cash"], GetShortCoinTextureString(cashGold), nil, TEXT_COLOR["money"])
+		end
+		if isPositive(questGold) then
+			self:AddRow(L["Gold quest"], GetShortCoinTextureString(questGold), nil, TEXT_COLOR["money"])
+		end
+		if isPositive(vendorProfit) then
+			self:AddRow(L["Vendor"], GetShortCoinTextureString(vendorProfit), nil, TEXT_COLOR["money"])
+		end
+	end
+
+	if not pvpMode then
+		local itemsLooted = FLogGlobalVars.track.drops and CountLootedItems(FLogVars.viewTotal)
+		if isPositive(itemsLooted) then
+			self:AddRow(L["Items looted"], nil, itemsLooted, TEXT_COLOR["gathering"])
+		end
+		local mobKills = FLogGlobalVars.track.kills and GetSessionVar("mobKills", FLogVars.viewTotal)
+		if isPositive(mobKills) then
+			self:AddRow(L["Mobs killed"], nil, mobKills, TEXT_COLOR["mob"])
+		end
+	end
 	
 	local xp = FLogGlobalVars.track.xp and GetSessionVar("xp", FLogVars.viewTotal)
 	if isPositive(xp) then 
@@ -1346,18 +1572,28 @@ function FarmLog_MainWindow:Refresh()
 	local valueIndex = DROP_META_INDEX_VALUE
 	if IsShiftKeyDown() then valueIndex = DROP_META_INDEX_VALUE_EACH end 
 
-	local addDropRows = function (dropMap, indent) 
-		local sortedItemLinks = SortMapKeys(dropMap, not sortLinksByText, not sortLinksByText, extractLink, extractGold)
-		for _, itemLink in ipairs(sortedItemLinks) do			
-			if not FLogGlobalVars.ignoredItems[itemLink] then 
+	-- kills: how many times the source was killed / gathered, to show each item's drop chance
+	local addDropRows = function (dropMap, indent, kills)
+		local sortedItemLinks
+		if FLogGlobalVars.sortBy == SORT_BY_KILLS then
+			-- most frequent drops first; old data without a drop counter falls back to the item count
+			sortedItemLinks = SortMapKeys(dropMap, true, true, nil, function (meta)
+				return meta[DROP_META_INDEX_TIMES] or meta[DROP_META_INDEX_COUNT] or 0
+			end)
+		else
+			sortedItemLinks = SortMapKeys(dropMap, not sortLinksByText, not sortLinksByText, extractLink, extractGold)
+		end
+		for _, itemLink in ipairs(sortedItemLinks) do
+			if not FLogGlobalVars.ignoredItems[itemLink] then
 				local meta = dropMap[itemLink]
 				local colorType = meta[DROP_META_INDEX_VALUE_TYPE] or "?"
 				local color = VALUE_TYPE_COLOR[colorType]
 				-- debug("|cff999999FarmLog_MainWindow:Refresh|r link |cffff9900"..itemLink.."|r color |cffff9900"..color.."|r")
 				local text = itemLink
-				if indent then text = "    "..text end 
-				local row = self:AddRow(text, GetShortCoinTextureString(meta[valueIndex]), meta[DROP_META_INDEX_COUNT], nil, color)
-				SetItemTooltip(row, itemLink)
+				if indent then text = "    "..text end
+				local rateText, rateLine = FormatDropRate(meta[DROP_META_INDEX_TIMES], kills)
+				local row = self:AddRow(text, GetShortCoinTextureString(meta[valueIndex]), meta[DROP_META_INDEX_COUNT], nil, color, rateText)
+				SetItemTooltip(row, itemLink, nil, rateLine)
 				SetItemActions(row, self:GetOnLogItemClick(itemLink))
 				row.root:Show();
 			end 
@@ -1396,15 +1632,56 @@ function FarmLog_MainWindow:Refresh()
 				sortedNames = SortMapKeys(sessionKills, sortByKills, sortByKills)
 			end 
 
+			-- combined total of the mobs the user picked (click a mob's name), e.g. several kinds of satyrs with the same loot
+			local totalMobs = GetFarmVar("totalMobs") or {}
+			local totalNames, totalKills, totalDrops = {}, 0, {}
+			for _, mobName in ipairs(sortedNames) do
+				if totalMobs[mobName] then
+					tinsert(totalNames, mobName)
+					totalKills = totalKills + (sessionKills[mobName] or 0)
+					totalDrops = mergeDrops(totalDrops, sessionDrops[mobName])
+				end
+			end
+			if #totalNames >= 2 then
+				local totalGold = 0
+				for _, meta in pairs(totalDrops) do
+					totalGold = totalGold + (meta[DROP_META_INDEX_VALUE] or 0)
+				end
+				local row = self:AddRow(string.format(L["total-mobs"], #totalNames), GetShortCoinTextureString(totalGold), totalKills, "00ff00")
+				SetItemTooltip(row, nil, table.concat(totalNames, "\n"), L["total-mobs-clear"])
+				SetItemActions(row, function(_, button)
+					if button ~= "LeftButton" then return end
+					SetFarmVar("totalMobs", nil)
+					FarmLog_MainWindow:Refresh()
+				end)
+				if FLogGlobalVars.track.drops then
+					addDropRows(totalDrops, true, totalKills)
+				end
+			end
+
 			-- add mob rows
 
-			for _, mobName in ipairs(sortedNames) do	
-				if mobName ~= L["Unknown"] or sessionDrops[mobName] then 
-					self:AddRow(mobName, nil, sessionKills[mobName], TEXT_COLOR[mobName] or TEXT_COLOR["mob"])
-				end 
-				if FLogGlobalVars.track.drops then 
-					addDropRows(sessionDrops[mobName] or {}, true)
-				end 
+			for _, mobName in ipairs(sortedNames) do
+				if mobName ~= L["Unknown"] or sessionDrops[mobName] then
+					local inTotal = totalMobs[mobName] == true
+					local row = self:AddRow(inTotal and (mobName.." |cff00ff00[+]|r") or mobName, nil, sessionKills[mobName], TEXT_COLOR[mobName] or TEXT_COLOR["mob"])
+					-- "Unknown" has no real kill count, so it can't be part of a total
+					if mobName ~= UNKNOWN_MOBNAME then
+						SetItemTooltip(row, nil, mobName, inTotal and L["total-mobs-remove"] or L["total-mobs-add"])
+						SetItemActions(row, function(_, button)
+							if button ~= "LeftButton" then return end
+							local selected = GetFarmVar("totalMobs") or {}
+							selected[mobName] = (not selected[mobName]) or nil
+							SetFarmVar("totalMobs", next(selected) and selected or nil)
+							FarmLog_MainWindow:Refresh()
+						end)
+					end
+				end
+				if FLogGlobalVars.track.drops then
+					-- "Unknown" has no real kill count (it is set to 1)
+					local kills = mobName ~= UNKNOWN_MOBNAME and sessionKills[mobName] or nil
+					addDropRows(sessionDrops[mobName] or {}, true, kills)
+				end
 			end
 		else 
 			local mergedDrops = {}
@@ -1540,24 +1817,142 @@ function FarmLog_SessionsWindow:Refresh()
 
 	if #sortedKeys == 1 then sessionSearchResult = sortedKeys[1] else sessionSearchResult = nil end 
 
-	for _, name in ipairs(sortedKeys) do 
+	for _, name in ipairs(sortedKeys) do
 		local farm = FLogVars.farms[name]
-		local gph = farm.goldPerHourTotal or farm.goldPerHour or 0 
+		local gph = farm.goldPerHourTotal or farm.goldPerHour or 0
+		local history = farm.history or {}
+		local expanded = self:IsFarmExpanded(name)
 		local text = name
-		local valueText = nil 
-		if isPositive(gph) then 
+		if #history > 0 then
+			local sign = expanded and "Minus" or "Plus"
+			text = "|TInterface\\Buttons\\UI-"..sign.."Button-Up:12:12|t "..name.." |cff777777("..#history..")|r"
+		end
+		local valueText = nil
+		if isPositive(gph) then
 			valueText = GetShortCoinTextureString(gph) .. " " .. L["g/h"]
-		end 
+		end
 		local row = self:AddRow(text, valueText)
-		SetItemTooltip(row)
-		SetItemActions(row, self:GetOnLogItemClick(name))
-	end 
+		SetItemTooltip(row, nil, #history > 0 and L["farm-row-help-history"] or L["farm-row-help"])
+		SetItemActions(row, self:GetOnLogItemClick(name, #history > 0))
+
+		if expanded then
+			-- newest first
+			for i = #history, 1, -1 do
+				self:AddHistoryRow(name, history[i])
+			end
+		end
+	end
 	HideRowsBeyond(self.visibleRows + 1, self)
 end
 
-function FarmLog_SessionsWindow:GetOnLogItemClick(sessionName) 
+-- which farms show their sessions: the current farm by default, others when clicked open
+local farmExpanded = {}
+
+function FarmLog_SessionsWindow:IsFarmExpanded(name)
+	if farmExpanded[name] == nil then return name == FLogVars.currentFarm end
+	return farmExpanded[name]
+end
+
+function FarmLog_SessionsWindow:ToggleFarmExpanded(name)
+	farmExpanded[name] = not self:IsFarmExpanded(name)
+	self:Refresh()
+end
+
+local function HistoryEntryTotal(entry)
+	return (entry.gold or 0) + (entry.vendor or 0) + (entry.ah or 0)
+end
+
+local function ShowHistoryTooltip(owner, farmName, entry)
+	GameTooltip:SetOwner(owner, "ANCHOR_LEFT")
+	GameTooltip:AddLine(farmName, 0.36, 0.77, 1)
+	GameTooltip:AddLine(date("%d.%m.%Y %H:%M", entry.ended), 0.6, 0.6, 0.6)
+	local function line(label, value) GameTooltip:AddDoubleLine(label, value, 0.7, 0.7, 0.7, 1, 1, 1) end
+	local total = HistoryEntryTotal(entry)
+	line(L["hist-time"], secondsToClock(entry.seconds))
+	if isPositive(entry.gold) then line(L["hist-money"], GetShortCoinTextureString(entry.gold)) end
+	if isPositive(entry.vendor) then line(L["hist-vendor"], GetShortCoinTextureString(entry.vendor)) end
+	if isPositive(entry.ah) then line(L["hist-ah"], GetShortCoinTextureString(entry.ah)) end
+	if isPositive(total) then
+		line(L["hist-total"], GetShortCoinTextureString(total))
+		if (entry.seconds or 0) >= 60 then
+			line(L["g/h"], GetShortCoinTextureString(math.floor(total / (entry.seconds / 3600))))
+		end
+	end
+	if isPositive(entry.xp) then line(L["XP"], numberToString(entry.xp)) end
+	if isPositive(entry.honor) then line(L["hist-honor"], numberToString(entry.honor)) end
+	if isPositive(entry.kills) then line(L["hist-kills"], numberToString(entry.kills)) end
+	if isPositive(entry.deaths) then line(L["hist-deaths"], numberToString(entry.deaths)) end
+
+	-- most valuable loot, all mobs together
+	local items = {}
+	for _, mobItems in pairs(entry.drops or {}) do
+		for itemLink, meta in pairs(mobItems) do
+			local item = items[itemLink] or {link = itemLink, count = 0, value = 0}
+			item.count = item.count + (meta[1] or 0)
+			item.value = item.value + (meta[2] or 0)
+			items[itemLink] = item
+		end
+	end
+	local sorted = {}
+	for _, item in pairs(items) do tinsert(sorted, item) end
+	table.sort(sorted, function(a, b) return a.value > b.value end)
+	if #sorted > 0 then
+		GameTooltip:AddLine(" ")
+		for i = 1, math.min(#sorted, 10) do
+			local item = sorted[i]
+			local name = item.link
+			if item.count > 1 then name = name.." |cffaaaaaax"..item.count.."|r" end
+			GameTooltip:AddDoubleLine(name, isPositive(item.value) and GetShortCoinTextureString(item.value) or "", 1, 1, 1, 1, 1, 1)
+		end
+		if #sorted > 10 then
+			GameTooltip:AddLine(string.format(L["hist-more-items"], #sorted - 10), 0.6, 0.6, 0.6)
+		end
+	end
+	GameTooltip:AddLine(" ")
+	GameTooltip:AddLine(L["hist-delete-help"], 0.5, 0.5, 0.5)
+	GameTooltip:Show()
+end
+
+function FarmLog_SessionsWindow:AddHistoryRow(farmName, entry)
+	local text = "      |cffaaaaaa"..date("%d.%m %H:%M", entry.ended).."|r  |cff777777"..secondsToClockShort(entry.seconds).."|r"
+	local total = HistoryEntryTotal(entry)
+	local row = self:AddRow(text, isPositive(total) and GetShortCoinTextureString(total) or nil, nil, "aaaaaa")
+	row.root:SetScript("OnEnter", function(frame)
+		frame:SetBackdrop({bgFile = "Interface/Tooltips/UI-Tooltip-Background"})
+		frame:SetBackdropColor(0.8, 0.8, 0.8, 0.6)
+		ShowHistoryTooltip(frame, farmName, entry)
+	end)
+	row.root:SetScript("OnLeave", function(frame)
+		GameTooltip_Hide()
+		frame:SetBackdrop(nil)
+	end)
+	SetItemActions(row, function(frame, button)
+		if button ~= "RightButton" then return end
+		FarmLog:AskQuestion(L["hist-delete-title"], L["hist-delete-question"], function()
+			local farm = FLogVars.farms[farmName]
+			if farm and farm.history then
+				for i, e in ipairs(farm.history) do
+					if e == entry then tremove(farm.history, i) break end
+				end
+			end
+			FarmLog_QuestionDialog:Hide()
+			FarmLog_SessionsWindow:Refresh()
+		end)
+	end)
+	return row
+end
+
+function FarmLog_SessionsWindow:GetOnLogItemClick(sessionName, hasHistory)
 	return function(self, button)
-		if button == "RightButton" then 
+		-- the +/- icon at the start of the row (or shift+click) opens the farm's sessions
+		if hasHistory and button ~= "RightButton" then
+			local cursorX = GetCursorPosition() / self:GetEffectiveScale()
+			if IsShiftKeyDown() or cursorX - self:GetLeft() <= 16 then
+				FarmLog_SessionsWindow:ToggleFarmExpanded(sessionName)
+				return
+			end
+		end
+		if button == "RightButton" then
 			FarmLog:AskQuestion(L["deletesession-title"], L["deletesession-question"], function() 
 				FarmLog:DeleteFarm(sessionName)
 				FarmLog_MainWindow:Refresh()
@@ -1651,10 +2046,35 @@ end
 
 -- Spell cast 
 
+-- gathering spells by name as well, for ranks / client spell IDs not listed above
+local gatherSpellNames = nil
+local function gatherKindByName(spellId)
+	if not gatherSpellNames then
+		gatherSpellNames = {}
+		for id, kind in pairs({[2366] = "herb", [2575] = "mine", [7620] = "fish", [8613] = "skin"}) do
+			local name = GetSpellName(id)
+			if name then gatherSpellNames[name] = kind end
+		end
+		if not next(gatherSpellNames) then gatherSpellNames = nil end -- spell data not ready yet, retry later
+	end
+	local name = gatherSpellNames and GetSpellName(spellId)
+	return name and gatherSpellNames[name]
+end
+
 function FarmLog:OnSpellCastEvent(unit, target, guid, spellId)
+	spellId = readable(spellId)
+	if not spellId then return end
 	debug("|cff999999OnSpellCastEvent|r spellId |cffff9900"..tostring(spellId))
 
-	if spellId == SPELL_HERBING then 
+	local kind = nil
+	if SPELL_HERBING[spellId] then kind = "herb"
+	elseif SPELL_MINING[spellId] then kind = "mine"
+	elseif SPELL_FISHING[spellId] then kind = "fish"
+	elseif SPELL_SKINNING[spellId] then kind = "skin"
+	elseif spellId ~= SPELL_OPEN and spellId ~= SPELL_OPEN_NOTEXT then kind = gatherKindByName(spellId)
+	end
+
+	if kind == "herb" then
 		miningMineName = nil 
 		skillName = L["Herbalism"]
 		skillNameTime = time()
@@ -1662,23 +2082,23 @@ function FarmLog:OnSpellCastEvent(unit, target, guid, spellId)
 		if skillTooltip1 == BL_ITEM_NAME then 
 			self:IncreaseBlackLotusPickStat("attempt")
 		end 
-	elseif SPELL_MINING[spellId] then 
+	elseif kind == "mine" then
 		skillName = L["Mining"]
 		if GameTooltipTextLeft1:GetText() then 
 			miningMineName = GameTooltipTextLeft1:GetText()
 			debug("|cff999999OnSpellCastEvent|r Setting miningMineName |cffff9900"..tostring(miningMineName))
 		end
 		skillNameTime = time()
-	elseif SPELL_FISHING[spellId] then
-		miningMineName = nil 
+	elseif kind == "fish" then
+		miningMineName = nil
 		skillName = L["Fishing"]
 		skillNameTime = time()
 	elseif spellId == SPELL_OPEN or spellId == SPELL_OPEN_NOTEXT then 
 		miningMineName = nil 
 		skillName = L["Treasure"]
 		skillNameTime = time()
-	elseif SPELL_SKINNING[spellId] then 
-		miningMineName = nil 
+	elseif kind == "skin" then
+		miningMineName = nil
 		skillName = L["Skinning"]
 		skillNameTime = time()
 	else 
@@ -1688,8 +2108,10 @@ function FarmLog:OnSpellCastEvent(unit, target, guid, spellId)
 end 
 
 function FarmLog:OnSpellCastSuccessEvent(unit, target, spellId)
+	spellId = readable(spellId)
+	if not spellId then return end
 	debug("|cff999999OnSpellCastSuccessEvent|r spellId |cffff9900"..tostring(spellId).."|r unit |cffff9900"..tostring(unit))
-	if not FLogGlobalVars.track.consumes or unit ~= "player" then return end 
+	if not FLogGlobalVars.track.consumes or unit ~= "player" then return end
 	local buffmeta = FarmLog.Consumes[tostring(spellId)]
 
 	if spellId == 27089 then
@@ -1907,46 +2329,150 @@ function FarmLog:OnCombatFactionChange(text)
 	end 
 end 
 
--- Combat log event
+-- Kill tracking
+--
+-- Forever closes the combat log to addons (registering COMBAT_LOG_EVENT_UNFILTERED shows a
+-- "blocked" popup). Kills by the player or the party arrive as the PARTY_KILL event instead,
+-- which carries only GUIDs. The mob's name is taken from a unit token that shows it (target,
+-- mouseover, focus, nameplates), or from names remembered when those units were seen.
 
-function FarmLog:OnCombatLogEvent()
-	local eventInfo = {CombatLogGetCurrentEventInfo()}
-	local eventName = eventInfo[2]
+local GUID_NAME_TTL = 10 * 60
+local guidNames = {} -- [guid] = {name, time}
 
-	if eventName == "PARTY_KILL" then 
-		if not FLogGlobalVars.track.kills then return end 
+local function rememberUnit(unit)
+	if not unit or not UnitExists(unit) or unitFlag(UnitPlayerControlled, unit) then return end
+	local guid, name = unitGUID(unit), unitName(unit)
+	if guid and name then
+		guidNames[guid] = {name, time()}
+	end
+end
+FarmLog.RememberUnit = rememberUnit
 
-		local mobName = eventInfo[9]
-		local mobGuid = eventInfo[8]
-		local mobFlags = eventInfo[10]
-		
-		if bit.band(mobFlags, COMBATLOG_OBJECT_CONTROL_PLAYER) == 0 then 
-			-- count mob kill
-			local sessionKills = GetSessionVar("kills", false)
-			sessionKills[mobName] = (sessionKills[mobName] or 0) + 1
+local function isPlayerControlledGUID(guid)
+	local kind = strsplit("-", guid)
+	return kind == "Player" or kind == "Pet"
+end
 
-			if FLogGlobalVars.track.drops then 
-				-- make sure this mob has a drops entry, even if it won't drop anything
-				local sessionDrops = GetSessionVar("drops", false)
-				if not sessionDrops[mobName] then 
-					sessionDrops[mobName] = {}
-				end 
-			end 
-			debug("Player "..eventInfo[5].." killed NPC "..mobName)
-		end 
-		FarmLog_MainWindow:Refresh()
-	end 
-end 
+local function nameForGUID(guid)
+	for _, unit in ipairs({"target", "mouseover", "focus", "softenemy"}) do
+		if unitGUID(unit) == guid then return unitName(unit) end
+	end
+	if C_NamePlate and C_NamePlate.GetNamePlates then
+		for _, plate in ipairs(C_NamePlate.GetNamePlates()) do
+			local unit = plate.namePlateUnitToken or (plate.UnitFrame and plate.UnitFrame.unit)
+			if unit and unitGUID(unit) == guid then return unitName(unit) end
+		end
+	end
+	local known = guidNames[guid]
+	return known and known[1] or nil
+end
+
+function FarmLog:PurgeGUIDNames()
+	local now = time()
+	for guid, meta in pairs(guidNames) do
+		if now - meta[2] >= GUID_NAME_TTL then guidNames[guid] = nil end
+	end
+end
+
+function FarmLog:OnPartyKill(attackerGUID, targetGUID)
+	if not FLogGlobalVars.track.kills then return end
+	targetGUID = readable(targetGUID)
+	if not targetGUID then
+		debug("|cff999999OnPartyKill|r victim GUID is secret, kill not counted")
+		return
+	end
+	if isPlayerControlledGUID(targetGUID) then return end
+
+	local mobName = nameForGUID(targetGUID)
+	if not mobName then
+		debug("|cff999999OnPartyKill|r no name known for "..targetGUID..", kill not counted")
+		return
+	end
+
+	-- count mob kill
+	local sessionKills = GetSessionVar("kills", false)
+	sessionKills[mobName] = (sessionKills[mobName] or 0) + 1
+	IncreaseSessionVar("mobKills", 1)
+
+	if FLogGlobalVars.track.drops then
+		-- make sure this mob has a drops entry, even if it won't drop anything
+		local sessionDrops = GetSessionVar("drops", false)
+		if not sessionDrops[mobName] then
+			sessionDrops[mobName] = {}
+		end
+	end
+	debug("Party killed NPC "..mobName)
+	FarmLog_MainWindow:Refresh()
+end
 
 -- Loot window event
 
+-- Fast auto loot takes the items before LOOT_OPENED fires, so the sources are read on
+-- LOOT_READY (which comes first) and again on LOOT_OPENED, and kept per item ID until the
+-- matching "You receive loot" chat message takes them. Each slot's own source is asked for
+-- (GetLootSourceInfo), which also keeps area loot from several corpses apart.
+local LOOT_SOURCE_TTL = 60
+local lootWindowHandled = false
+local lootWindowMobName = nil
+local lootWindowFromSkill = false
+local lootSlotsSeen = {}
+
+local function slotSourceName(slot)
+	if not GetLootSourceInfo then return nil end
+	local ok, guid = pcall(GetLootSourceInfo, slot)
+	guid = ok and readable(guid) or nil
+	if not guid then return nil end
+	local kind = strsplit("-", guid)
+	if kind ~= "Creature" and kind ~= "Vehicle" then return nil end -- herbs, ore, chests: skill name is used
+	return nameForGUID(guid)
+end
+
+local function pushLootSource(itemId, mobName)
+	local list = lastMobLoot[itemId]
+	if not list then
+		list = {}
+		lastMobLoot[itemId] = list
+	end
+	tinsert(list, {mobName, time()})
+end
+
+-- the mob an item from the chat came from, or nil
+local function popLootSource(itemId)
+	local list = itemId and lastMobLoot[itemId]
+	if not list then return nil end
+	local now = time()
+	while #list > 0 do
+		local entry = tremove(list, 1)
+		if now - entry[2] <= LOOT_SOURCE_TTL then
+			if #list == 0 then lastMobLoot[itemId] = nil end
+			return entry[1]
+		end
+	end
+	lastMobLoot[itemId] = nil
+	return nil
+end
+
+function FarmLog:OnLootClosed()
+	lootWindowHandled = false
+	lootWindowMobName = nil
+	lootWindowFromSkill = false
+	lootSlotsSeen = {}
+end
+
 function FarmLog:OnLootOpened(autoLoot)
-	if not FLogGlobalVars.track.drops then return end 
+	if not FLogGlobalVars.track.drops then return end
 
 	local now = time()
 	local lootCount = GetNumLootItems()
 	local mobName = nil
 	debug("|cff999999FarmLog:OnLootOpened|r skillName |cffff9900"..tostring(skillName))
+
+	if lootWindowHandled then
+		-- LOOT_OPENED after LOOT_READY: only pick up slots that weren't readable before
+		self:MapLootSlots(lootCount, lootWindowMobName, lootWindowFromSkill)
+		return
+	end
+	lootWindowHandled = true
 
 	if skillName then
 		local sessionKills = GetSessionVar("kills", false)
@@ -1968,23 +2494,32 @@ function FarmLog:OnLootOpened(autoLoot)
 			mobName = skillName
 		end
 	end 
-	if not mobName and UnitIsEnemy("player", "target") and UnitIsDead("target") and not lastLootedMobs[UnitGUID("target")] then 
-		lastLootedMobs[UnitGUID("target")] = time()
-		mobName = UnitName("target") 
-	end 
+	local targetGUID = unitGUID("target")
+	if not mobName and targetGUID and unitFlag(UnitIsEnemy, "player", "target") and unitFlag(UnitIsDead, "target") and not lastLootedMobs[targetGUID] then
+		lastLootedMobs[targetGUID] = time()
+		mobName = unitName("target")
+	end
 	
 	debug("|cff999999FarmLog:OnLootOpened|r mobName |cffff9900"..tostring(mobName))
-	lastMobLoot = {}
-	skillName = nil 
-	skillNameTime = nil 
-	for i = 1, lootCount do 
-		local link = GetLootSlotLink(i)
-		if link then 
-			debug("|cff999999FarmLog:OnLootOpened|r link |cffff9900"..link)
-			lastMobLoot[link] = mobName
-		end 
-	end 
-end 
+	lootWindowMobName = mobName
+	-- a gathering loot is never a mob: don't let a slot's source override it
+	lootWindowFromSkill = skillName ~= nil
+	self:MapLootSlots(lootCount, mobName, lootWindowFromSkill)
+	skillName = nil
+	skillNameTime = nil
+end
+
+function FarmLog:MapLootSlots(lootCount, fallbackName, fromSkill)
+	for i = 1, lootCount do
+		local link = not lootSlotsSeen[i] and GetLootSlotLink(i)
+		if link then
+			lootSlotsSeen[i] = true
+			local name = (not fromSkill and slotSourceName(i)) or fallbackName
+			debug("|cff999999FarmLog:MapLootSlots|r link |cffff9900"..link.."|r source |cffff9900"..tostring(name))
+			if name then pushLootSource(extractItemID(link), name) end
+		end
+	end
+end
 
 
 -- Currency event
@@ -2000,7 +2535,7 @@ local MoneyStrings = {
 	_G.LOOT_MONEY_SPLIT_GUILD,
 	_G.YOU_LOOT_MONEY,
 	_G.YOU_LOOT_MONEY_GUILD,
-	_G.ERR_QUEST_REWARD_MONEY_S,
+	-- quest rewards are counted from QUEST_TURNED_IN (OnQuestTurnedIn)
 }
 local GOLD_AMOUNT_inv = _G.GOLD_AMOUNT:gsub("%%d", "(%1+)")
 local SILVER_AMOUNT_inv = _G.SILVER_AMOUNT:gsub("%%d", "(%1+)")
@@ -2026,8 +2561,16 @@ function FarmLog:OnMoneyEvent(text)
 	if money then 
 		IncreaseSessionVar("gold", money)
 		FarmLog_MainWindow:Refresh()
-	end 
-end 
+	end
+end
+
+function FarmLog:OnQuestTurnedIn(questID, xpReward, moneyReward)
+	moneyReward = tonumber(readable(moneyReward))
+	if not moneyReward or moneyReward <= 0 then return end
+	IncreaseSessionVar("gold", moneyReward)
+	IncreaseSessionVar("questGold", moneyReward)
+	FarmLog_MainWindow:Refresh()
+end
 
 
 -- Black lotus tracking
@@ -2086,9 +2629,17 @@ function FarmLog:LogBlackLotus(mapName, pickMeta)
 end 
 
 function FarmLog:IncreaseBlackLotusPickStat(statName)
-	for skillIndex=1,50 do 
-		local skillName, _, _, skillRank, _, skillGear = GetSkillLineInfo(skillIndex)
-		if skillName == SKILL_HERB_TEXT then 
+	local numSkills = (C_SkillInfo and C_SkillInfo.GetNumSkillLines and C_SkillInfo.GetNumSkillLines()) or 50
+	for skillIndex=1,numSkills do
+		local skillName, skillRank, skillGear
+		if C_SkillInfo and C_SkillInfo.GetSkillLineInfo then
+			local info = C_SkillInfo.GetSkillLineInfo(skillIndex)
+			if info then skillName, skillRank, skillGear = info.name, info.rank or 0, info.modifier or 0 end
+		else
+			local _
+			skillName, _, _, skillRank, _, skillGear = GetSkillLineInfo(skillIndex)
+		end
+		if skillName and (skillName == SKILL_HERB_TEXT or (string.gsub(skillName, "%A", "")) == SKILL_HERB_TEXT) then
 			local rank = tostring(skillRank + skillGear)
 			-- debug("|cff999999IncreaseBlackLotusPickStat|r found |cffff9900"..tostring(skillName).."|r index |cffff9900"..skillIndex.."|r rank |cffff9900"..skillRank)
 			local rankMeta = FLogGlobalVars.blp[rank]
@@ -2146,35 +2697,74 @@ function FarmLog:ShowBlackLotusTimers()
 	end 
 end 
 
+-- Auction price sources ----------------------------------------------------------------------
+-- TradeSkillMaster: price by the source picked in the options, plus its "sold per day".
+-- Returns nil when TSM isn't loaded or has no price for the item.
+local function GetTSMPrice(normLink)
+	if not (TSM_API and TSM_API.ToItemString and TSM_API.GetCustomPriceValue) then return nil end
+	local ok, itemString = pcall(TSM_API.ToItemString, normLink)
+	if not ok or not itemString then return nil end
+	local source = TSM_PRICE_SOURCES["tsm-price-source-"..(FLogGlobalVars.tsmPriceSource or 0)] or "DBMarket"
+	local okPrice, price = pcall(TSM_API.GetCustomPriceValue, source, itemString)
+	local okSold, sold = pcall(TSM_API.GetCustomPriceValue, "DBRegionSoldPerDay", itemString)
+	return okPrice and price or nil, okSold and sold or nil
+end
+
+-- Auctionator (current API, or the old Atr_ one). Nil when not loaded or no price.
+local function GetAuctionatorPrice(normLink)
+	local api = Auctionator and Auctionator.API and Auctionator.API.v1
+	if api and api.GetAuctionPriceByItemLink then
+		local ok, price = pcall(api.GetAuctionPriceByItemLink, ADDON_NAME, normLink)
+		if ok then return price end
+	elseif Atr_GetAuctionBuyout then
+		local ok, price = pcall(Atr_GetAuctionBuyout, normLink)
+		if ok then return price end
+	end
+	return nil
+end
+
+-- Name of the auction addon prices come from, nil when only FarmLog's own AH scan is available.
+function FarmLog:GetAuctionPriceAddon()
+	if TSM_API and TSM_API.GetCustomPriceValue then return "TSM" end
+	if (Auctionator and Auctionator.API and Auctionator.API.v1) or Atr_GetAuctionBuyout then return "Auctionator" end
+	return nil
+end
+
 -- Loot helper
+-- Value of one item:
+--   manual price set by the user (/fl ah)          > always wins
+--   gray (poor) items                              > vendor price
+--   white and better                               > auction price: TSM, else Auctionator,
+--                                                    else FarmLog's own AH scan
+-- The auction price is used only if it beats the vendor price (after the 15% AH cut + 1s),
+-- otherwise the item is worth its vendor price.
 function FarmLog:GetItemValue(itemLink)
 	local _, _, quality, _, _, _, _, _, _, _, vendorPrice = GetItemInfo(itemLink)
 	local normLink = normalizeLink(itemLink)
-	local ahValue = FarmLog:GetManualPrice(normLink)
-	local soldPerDayTSM = nil
-	if ahValue then
-		return ahValue, VALUE_TYPE_MANUAL
-	elseif not quality or quality >= FLogGlobalVars.ahMinQuality then 
-		-- debug("GetItemValue   "..itemLink.."   quality "..quality)
-		local GetTSMPrice = TSM_API and function(link) 
-			local TSM_ItemString = TSM_API.ToItemString(normLink)
-			soldPerDayTSM = TSM_API.GetCustomPriceValue("DBRegionSoldPerDay", TSM_ItemString)
-			return TSM_API.GetCustomPriceValue(TSM_PRICE_SOURCES["tsm-price-source-"..FLogGlobalVars.tsmPriceSource], TSM_ItemString)
-		end
-		local GetAuctionatorPrice = Auctionator and function(link)
-			return Auctionator.API.v1.GetAuctionPriceByItemLink("FarmLog", link)
-		end
-		local PriceCheck = Atr_GetAuctionBuyout or GetAuctionatorPrice or GetTSMPrice or GetAHScanPrice
-		ahValue = PriceCheck(normLink)
+	local manualValue = FarmLog:GetManualPrice(normLink)
+	if manualValue then
+		return manualValue, VALUE_TYPE_MANUAL
 	end
 
-	-- check if AH price (-15%) > vendor price + 1s
-	-- also, if the AH price came from TSM, check the 'avg daily sold' value. If it's lower than 1, use the vendor price.
-	if isPositive(ahValue) 
-		and (not isPositive(vendorPrice) or ahValue * 0.85 > vendorPrice + 100) 
-		and (not FLogGlobalVars.minQuantitySold or TSM_API == nil or (isPositive(soldPerDayTSM) and soldPerDayTSM >= 1)) then
+	local ahValue, soldPerDayTSM, fromTSM
+	-- quality is nil while the item isn't cached yet: try the auction price anyway
+	if not quality or quality >= 1 then
+		ahValue, soldPerDayTSM = GetTSMPrice(normLink)
+		fromTSM = isPositive(ahValue)
+		if not fromTSM then
+			ahValue = GetAuctionatorPrice(normLink)
+		end
+		if not isPositive(ahValue) then
+			ahValue = GetAHScanPrice(normLink)
+		end
+	end
+
+	-- with TSM, the "min quantity sold" option drops items that sell less than once a day
+	local sellsWell = not FLogGlobalVars.minQuantitySold or not fromTSM or (isPositive(soldPerDayTSM) and soldPerDayTSM >= 1)
+	if isPositive(ahValue) and sellsWell
+		and (not isPositive(vendorPrice) or ahValue * 0.85 > vendorPrice + 100) then
 		return ahValue, VALUE_TYPE_SCAN
-	elseif isPositive(vendorPrice) then 
+	elseif isPositive(vendorPrice) then
 		return vendorPrice, VALUE_TYPE_VENDOR
 	end
 	return 0, VALUE_TYPE_NOVALUE
@@ -2236,9 +2826,12 @@ function FarmLog:InsertLoot(mobName, itemLink, count, vendorPrice, section, mul)
 		meta[DROP_META_INDEX_COUNT] = totalCount
 		meta[DROP_META_INDEX_VALUE] = value * totalCount
 		meta[DROP_META_INDEX_VALUE_EACH] = value
-		meta[DROP_META_INDEX_VALUE_TYPE] = priceType				
+		meta[DROP_META_INDEX_VALUE_TYPE] = priceType
+		if meta[DROP_META_INDEX_TIMES] then
+			meta[DROP_META_INDEX_TIMES] = meta[DROP_META_INDEX_TIMES] + 1
+		end
 	else
-		sessionDrops[mobName][itemLink] = {count, value * count, value, priceType}
+		sessionDrops[mobName][itemLink] = {count, value * count, value, priceType, 1}
 	end
 end
 
@@ -2316,6 +2909,14 @@ local function ParseSelfLootEvent(chatmsg)
 end
 
 
+-- Tradeskill (7) / Herb (9)
+local function isHerbItem(itemLink)
+	local getInstant = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+	if not getInstant or not itemLink then return false end
+	local _, _, _, _, _, classID, subclassID = getInstant(itemLink)
+	return classID == 7 and subclassID == 9
+end
+
 function FarmLog:OnLootEvent(text, second, third)
 	local now = time()
 	local itemLink, quantity = ParseSelfLootEvent(text)
@@ -2326,7 +2927,7 @@ function FarmLog:OnLootEvent(text, second, third)
 		itemLink = sLink
 	end
 	local itemId = extractItemID(itemLink)
-	debug("|cff999999OnLootEvent|r itemId |cffff9900"..tostring(itemId).." | second "..second.." | third "..third)
+	debug("|cff999999OnLootEvent|r itemId |cffff9900"..tostring(itemId).." | second "..tostring(second).." | third "..tostring(third))
 	if itemId == tostring(BL_ITEMID) then 
 		-- start timer even if not in session
 		self:LogBlackLotusCurrentLocation(true)
@@ -2336,17 +2937,26 @@ function FarmLog:OnLootEvent(text, second, third)
 	if not FLogVars.enabled then return end 
 
 	local _, _, itemRarity, _, _, itemType, _, _, _, _, vendorPrice = GetItemInfo(itemLink);
-	mobName = lastMobLoot[itemLink]
+	-- by item ID: the chat link and the loot slot link can differ in their level / bonus fields
+	local mobName = popLootSource(itemId)
 
-	if not mobName then 
+	if not mobName then
 		-- loot window hasn't opened yet
-		if not UnitInParty("player") and not IsInRaid() and UnitIsEnemy("player", "target") and UnitIsDead("target") and not lastLootedMobs[UnitGUID("target")] then 
-			debug("Assuming targeted mob for loot source, GUID "..UnitGUID("target")) 
-			lastLootedMobs[UnitGUID("target")] = time()
+		local targetGUID = unitGUID("target")
+		if targetGUID and not UnitInParty("player") and not IsInRaid() and unitFlag(UnitIsEnemy, "player", "target") and unitFlag(UnitIsDead, "target") and not lastLootedMobs[targetGUID] then
+			debug("Assuming targeted mob for loot source, GUID "..targetGUID)
+			lastLootedMobs[targetGUID] = time()
 			-- with fast loot the loot window opens late and is empty, we assume that our dead target is the source
 			-- unless in party / raid where we can receive items from rolls / ML
-			mobName = UnitName("target")
-		else 
+			mobName = unitName("target")
+		end
+		if not mobName and isHerbItem(itemLink) then
+			-- the herbalism cast wasn't seen: a herb with no known source was picked from a node
+			mobName = L["Herbalism"]
+			local sessionKills = GetSessionVar("kills", false)
+			if not sessionKills[mobName] then sessionKills[mobName] = 1 end
+		end
+		if not mobName then
 			mobName = UNKNOWN_MOBNAME
 			if now - lastUnknownLootTime > LOOT_AUTOFIX_TIMEOUT_SEC then lastUnknownLoot = {} end 
 			lastUnknownLootTime = now 
@@ -2393,7 +3003,7 @@ function FarmLog:OnAddonLoaded()
 	C_Timer.After(5, function()
 		local isLoaded = (C_AddOns and C_AddOns.IsAddOnLoaded) or IsAddOnLoaded
 		if not FLogVars.quickAurasRecommended and not isLoaded("QuickAuras") then
-			out(string.format(L["quickauras-recommend"], CREDITS))
+			out(L["quickauras-recommend"])
 			FLogVars.quickAurasRecommended = true
 		end
 	end)
@@ -2440,7 +3050,11 @@ function FarmLog:OnAddonLoaded()
 	FarmLog_SetTextButtonBackdropColor(FarmLog_MainWindow_SessionsButton)
 	FarmLog_SetTextButtonBackdropColor(FarmLog_MainWindow_ClearButton)
 	FarmLog_SetTextButtonBackdropColor(FarmLog_MainWindow_NewSessionButton)
+	FarmLog_MainWindow:UpdatePauseButton()
 	FarmLog_SetTextButtonBackdropColor(FarmLog_SessionsWindow_Buttons_NewFarmButton)
+	FarmLog_SetTextButtonBackdropColor(FarmLog_MainWindow_CloseButton)
+	FarmLog_SetTextButtonBackdropColor(FarmLog_SessionsWindow_CloseButton)
+	FarmLog_SetTextButtonBackdropColor(FarmLog_LogWindow_CloseButton)
 
 	-- sessions window buttons
 	if FLogGlobalVars.sortSessionsBy == SORT_BY_TEXT then 
@@ -2589,6 +3203,7 @@ end
 -- Enter combat 
 
 function FarmLog:OnEnterCombat()
+	self:PurgeGUIDNames()
 	local now = time()
 	for guid, t in pairs(lastLootedMobs) do
 		if now - t >= PURGE_LOOTED_MOBS_SECONDS then 
@@ -2601,7 +3216,7 @@ end
 
 function FarmLog:OnUpdateBattlefieldStatus(arg1, arg2, arg3) 
 	debug("OnUpdateBattlefieldStatus - "..tostring(arg1 or "").."  "..tostring(arg2 or "").."  "..tostring(arg3 or ""))
-	local winner = GetBattlefieldWinner()
+	local winner = GetBattlefieldWinner and readable(GetBattlefieldWinner())
 	debug("GetBattlefieldWinner() = "..tostring(winner))
 	debug("FLogVars.instanceName = "..(FLogVars.instanceName or ""))
 	if selfPlayerFaction and FLogVars.instanceName and winner and not bgResultRecorded then 
@@ -2618,54 +3233,144 @@ end
 
 -- Tooltip extend --------------------------------------------------------------------------
 
-local OriginalOnTooltipSetUnit = nil 
+local tooltipHooked = false
 
-local function OnTooltipSetUnit(...)
-	OriginalOnTooltipSetUnit(GameTooltip, ...)
-
-	local _, unit = GameTooltip:GetUnit()
-	if FLogGlobalVars.honorDRinBGs or not FLogVars.inInstance then 
-		if unit and UnitExists(unit) and UnitIsEnemy(unit, "player") and UnitIsPlayer(unit) and UnitLevel(unit) >= UnitLevel("player") - 10 then 
-			local name = UnitName(unit)
-			local honor = FarmLog:EstimatedHonorPercent(name) * 100
-			GameTooltip:AddLine("|cff"..HonorDRColor[honor]..honor.."% "..L["Honor"])
+local function OnTooltipSetUnit(tooltip)
+	if tooltip ~= GameTooltip or not FLogGlobalVars.showHonorPercentOnTooltip then return end
+	local _, unit = tooltip:GetUnit()
+	unit = readable(unit)
+	if FLogGlobalVars.honorDRinBGs or not FLogVars.inInstance then
+		if unit and UnitExists(unit) and unitFlag(UnitIsEnemy, unit, "player") and unitFlag(UnitIsPlayer, unit) then
+			local level, playerLevel = readable(UnitLevel(unit)), readable(UnitLevel("player"))
+			local name = unitName(unit)
+			if name and level and playerLevel and level >= playerLevel - 10 then
+				local honor = FarmLog:EstimatedHonorPercent(name) * 100
+				tooltip:AddLine("|cff"..(HonorDRColor[honor] or HonorDRColor[0])..honor.."% "..L["Honor"])
+			end
 		end
-	end  
-	
-	GameTooltip:Show()
+	end
 end
 
-function FarmLog:HookTooltip() 
-	if FLogGlobalVars.showHonorPercentOnTooltip and OriginalOnTooltipSetUnit == nil then
-		OriginalOnTooltipSetUnit = GameTooltip:GetScript("OnTooltipSetUnit") or false
-		GameTooltip:SetScript("OnTooltipSetUnit", OnTooltipSetUnit)
+function FarmLog:HookTooltip()
+	if tooltipHooked then return end
+	if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum.TooltipDataType then
+		-- modern client: a post call, the tooltip's own scripts are left alone (no taint)
+		TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Unit, OnTooltipSetUnit)
+	else
+		GameTooltip:HookScript("OnTooltipSetUnit", OnTooltipSetUnit)
 	end
-end 
+	tooltipHooked = true
+end
 
 -- Auction House Scan --------------------------------------------------------------------------
 
+-- The modern client has no QueryAuctionItems "getAll": the whole auction house is read with
+-- C_AuctionHouse.ReplicateItems, which the game allows about once in 15 minutes and which
+-- needs the auction house window open. Its rows come in over several REPLICATE_ITEM_LIST_UPDATE
+-- events, so reading starts once they stop arriving for a moment.
+local AH_REPLICATE_COOLDOWN = 15 * 60
+local AH_REPLICATE_SETTLE = 2 -- seconds without a new REPLICATE_ITEM_LIST_UPDATE
+local AH_REPLICATE_TIMEOUT = 30 -- seconds after the request: read whatever is there
+local ahScanRequestTime = 0
+local ahScanSettleAt = nil
+local auctionHouseOpen = false
+
+local function UseReplicateAPI()
+	return C_AuctionHouse ~= nil and C_AuctionHouse.ReplicateItems ~= nil
+end
+
+local function GetNumAuctionRows()
+	if UseReplicateAPI() then return C_AuctionHouse.GetNumReplicateItems() or 0 end
+	return (GetNumAuctionItems("list"))
+end
+
+local function GetAuctionRow(index)
+	if UseReplicateAPI() then
+		-- replicate rows are 0-based
+		-- (the name may still be loading: the price only needs the link, quality and buyout)
+		local _, _, count, quality, _, _, _, _, _, buyoutPrice = C_AuctionHouse.GetReplicateItemInfo(index - 1)
+		local link = C_AuctionHouse.GetReplicateItemLink(index - 1)
+		if quality and quality < 0 then quality = nil end
+		return count, quality, buyoutPrice, link, true
+	end
+	local name, _, count, quality, _, _, _, _, _, buyoutPrice = GetAuctionItemInfo("list", index)
+	return count, quality, buyoutPrice, GetAuctionItemLink("list", index), name ~= nil and name ~= ""
+end
+
 function FarmLog:ScanAuctionHouse()
-	local canQuery, canMassQuery = CanSendAuctionQuery("list")
-	if not canMassQuery then 
-		out("|cffff4444Can't mass scan yet. You can do this once in 15 minutes.")
-		return 
-	end 
+	if UseReplicateAPI() then
+		if not auctionHouseOpen then
+			out("|cffff4444Open the Auction House window first.")
+			return
+		end
+		local last = FLogGlobalVars.ahReplicateTime or 0
+		local left = last + AH_REPLICATE_COOLDOWN - time()
+		if left > 0 and last <= time() then
+			out("|cffff4444Can't mass scan yet. You can do this once in 15 minutes ("..secondsToClockShort(left).." left).")
+			return
+		end
+		FLogGlobalVars.ahReplicateTime = time()
+		C_AuctionHouse.ReplicateItems()
+	else
+		local canQuery, canMassQuery = CanSendAuctionQuery("list")
+		if not canMassQuery then
+			out("|cffff4444Can't mass scan yet. You can do this once in 15 minutes.")
+			return
+		end
+		QueryAuctionItems("", nil, nil, 0, false, FLogGlobalVars.ahMinQuality, true)
+	end
 	out("|cffffee44Starting Auction House scan... ")
 	out("|cffaaaaaaThis may take around 30 seconds, depending on how many items are on the AH.")
-	ahScanRequested = true 
-	QueryAuctionItems("", nil, nil, 0, false, FLogGlobalVars.ahMinQuality, true)
+	ahScanRequested = true
+	ahScanRequestTime = GetTime()
+	ahScanSettleAt = nil
 end
 
 function FarmLog:OnAuctionUpdate()
-	if ahScanRequested then 
+	if ahScanRequested then
 		debug("|cff00ffffOnAuctionUpdate|r Results arrived")
 		self:PrepareAuctionHouseResults()
 		self:AnalyzeAuctionHouseResults()
-	end 
+	end
+end
+
+function FarmLog:OnReplicateUpdate()
+	if ahScanRequested then
+		ahScanSettleAt = GetTime() + AH_REPLICATE_SETTLE
+	end
+end
+
+-- called from OnUpdate while a replicate scan is pending
+function FarmLog:CheckReplicateSettled()
+	if not ahScanRequested or not UseReplicateAPI() then return end
+	local now = GetTime()
+	if (ahScanSettleAt and now >= ahScanSettleAt) or now - ahScanRequestTime >= AH_REPLICATE_TIMEOUT then
+		ahScanSettleAt = nil
+		if GetNumAuctionRows() == 0 then
+			ahScanRequested = false
+			out("|cffff4444The Auction House sent no results. Try again in 15 minutes.")
+			return
+		end
+		self:OnAuctionUpdate()
+	end
+end
+
+function FarmLog:OnAuctionHouseShow()
+	auctionHouseOpen = true
+end
+
+function FarmLog:OnAuctionHouseClosed()
+	auctionHouseOpen = false
+	if ahScanRequested then
+		ahScanRequested = false
+		ahScanSettleAt = nil
+		out("|cffff4444Auction House closed before the scan results arrived.")
+	end
 end
 
 function FarmLog:PrepareAuctionHouseResults()
-	ahScanResultsShown, ahScanResultsTotal = GetNumAuctionItems("list")
+	ahScanResultsShown = GetNumAuctionRows()
+	ahScanResultsTotal = ahScanResultsShown
 	ahScanRequested = false 
 	ahScanning = true 
 	ahScanIndex = 1
@@ -2682,9 +3387,8 @@ end
 
 -- Only write prices and count the row once all required auction data is ready.
 local function ScanAuctionHouseItem(x)
-	local name, _, _, quality, _, _, _, _, _, buyoutPrice = GetAuctionItemInfo("list", x)
-	local link = GetAuctionItemLink("list", x)
-	if name == nil or name == "" or not (link and string.match(link, "|Hitem:([^|]+)|h"))
+	local count, quality, buyoutPrice, link, hasName = GetAuctionRow(x)
+	if not hasName or not (link and string.match(link, "|Hitem:([^|]+)|h"))
 		or quality == nil or buyoutPrice == nil then
 		ahScanBadItems = ahScanBadItems + 1
 		table.insert(ahScanBadIndexes, x)
@@ -2694,9 +3398,11 @@ local function ScanAuctionHouseItem(x)
 	-- Ignore auctions without buyout and items below the configured quality.
 	if buyoutPrice > 0 and quality >= FLogGlobalVars.ahMinQuality then
 		link = normalizeLink(link)
+		-- buyout is for the whole stack: keep the price of one item
+		local each = math.floor(buyoutPrice / math.max(count or 1, 1))
 		local price = GetAHScanPrice(link)
-		if not price or price > buyoutPrice then
-			SetAHScanPrice(link, buyoutPrice)
+		if not price or price > each then
+			SetAHScanPrice(link, each)
 		end
 	end
 end
@@ -2742,10 +3448,26 @@ end
 -- OnEvent
 
 function FarmLog:OnEvent(event, ...)
+	-- chat text can be secret on Forever (e.g. during an encounter): it can't be parsed then
+	if strsub(event, 1, 9) == "CHAT_MSG_" and not readable((...)) then return end
 
-	if FLogVars.enabled then 
+	if event == "LOOT_CLOSED" then
+		self:OnLootClosed()
+		return
+	elseif event == "PLAYER_TARGET_CHANGED" then
+		rememberUnit("target")
+		return
+	elseif event == "UPDATE_MOUSEOVER_UNIT" then
+		rememberUnit("mouseover")
+		return
+	elseif event == "NAME_PLATE_UNIT_ADDED" then
+		rememberUnit(...)
+		return
+	end
+
+	if FLogVars.enabled then
 		-- debug(event)
-		if event == "LOOT_OPENED" then
+		if event == "LOOT_READY" or event == "LOOT_OPENED" then
 			self:OnLootOpened(...)			
 		elseif event == "CHAT_MSG_COMBAT_XP_GAIN" then 
 			self:OnCombatXPEvent(...);			
@@ -2754,12 +3476,14 @@ function FarmLog:OnEvent(event, ...)
 		elseif event == "CHAT_MSG_OPENING" then 
 			debug("|cffff9900CHAT_MSG_OPENING|r")
 			debug(...)
-		elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then 
-			self:OnCombatLogEvent(...);		
-		elseif event == "CHAT_MSG_CURRENCY" then 
+		elseif event == "PARTY_KILL" then
+			self:OnPartyKill(...)
+		elseif event == "CHAT_MSG_CURRENCY" then
 			self:OnCurrencyEvent(...)	
 		elseif event == "CHAT_MSG_MONEY" then 
-			self:OnMoneyEvent(...)	
+			self:OnMoneyEvent(...)
+		elseif event == "QUEST_TURNED_IN" then
+			self:OnQuestTurnedIn(...)
 		elseif event == "UNIT_SPELLCAST_SENT" then 
 			self:OnSpellCastEvent(...)
 		elseif event == "UNIT_SPELLCAST_SUCCEEDED" then 
@@ -2790,6 +3514,12 @@ function FarmLog:OnEvent(event, ...)
 		self:OnInstanceInfoEvent(...)
 	elseif event == "AUCTION_ITEM_LIST_UPDATE" then
 		self:OnAuctionUpdate()
+	elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
+		self:OnReplicateUpdate()
+	elseif event == "AUCTION_HOUSE_SHOW" then
+		self:OnAuctionHouseShow()
+	elseif event == "AUCTION_HOUSE_CLOSED" then
+		self:OnAuctionHouseClosed()
 	elseif event == "PLAYER_REGEN_DISABLED" then 
 		self:OnEnterCombat()
 	elseif event == "UI_ERROR_MESSAGE" then 
@@ -2818,9 +3548,12 @@ function FarmLog:OnUpdate()
 			skillName = nil 
 		end 
 	end 
-	if ahScanning then 
+	if ahScanRequested then
+		self:CheckReplicateSettled()
+	end
+	if ahScanning then
 		self:AnalyzeAuctionHouseResults()
-	end 
+	end
 	if addonLoadedTime and time() - addonLoadedTime > BL_TIMERS_DELAY then 
 		addonLoadedTime = nil 
 		self:ShowBlackLotusTimers()
@@ -2844,9 +3577,9 @@ function FarmLog:OnUpdate()
 			honorFrenzyTest = false
 		end 
 	end 
-	if FLogPlayerAlert and UnitPlayerControlled("mouseover") then 
-		local name = UnitName("mouseover") 
-		if name ~= lastPlayerChecked then 
+	if FLogPlayerAlert and unitFlag(UnitPlayerControlled, "mouseover") then
+		local name = unitName("mouseover")
+		if name and name ~= lastPlayerChecked then
 			lastPlayerChecked = name 
 			for alertName, db in pairs(FLogPlayerAlert) do 
 				local t = db[name]
@@ -2920,11 +3653,7 @@ function FarmLog_MinimapButton:Clicked(button)
 		FarmLog:ToggleLogging()
 	else
 		if IsShiftKeyDown() then
-			if Settings and Settings.OpenToCategory then
-				Settings.OpenToCategory("FarmLog")
-			elseif InterfaceOptionsFrame_OpenToCategory then
-				InterfaceOptionsFrame_OpenToCategory(FarmLog.InterfacePanel)
-			end
+			FarmLog:OpenOptions()
 		elseif IsControlKeyDown() then
 			FarmLog_MainWindow_SessionsButton:Clicked()
 		else
@@ -2947,6 +3676,9 @@ function FarmLog_MainWindow:SavePosition()
 end 
 
 -- heads up display
+
+local HUD_START_COLOR = {0.08, 0.30, 0.10} -- dark green
+local HUD_PAUSE_COLOR = {0.33, 0.06, 0.10} -- dark burgundy
 
 function FarmLog_HUD:ResetPosition()
 	self:ClearAllPoints()
@@ -2975,13 +3707,21 @@ function FarmLog_HUD:Refresh()
 			total = GetShortCoinTextureString(GetFarmVar("gold") or 0)
 		end 
 	end 
+	local toggleBtn = FarmLog_HUD_ToggleButton
+	toggleBtn.text:SetText(FLogVars.enabled and L["hud-pause"] or L["hud-start"])
+	local tint = FLogVars.enabled and HUD_PAUSE_COLOR or HUD_START_COLOR
+	if toggleBtn.tint ~= tint then
+		toggleBtn.tint = tint
+		FarmLog_SetTextButtonBackdropColor(toggleBtn, toggleBtn:IsMouseOver())
+	end
 	FarmLog_HUD_Line1N:SetText(sessionColor..secondsToClockShort(FarmLog:GetCurrentSessionTime()))
 	FarmLog_HUD_Line1:SetText(TITLE_COLOR..FLogVars.currentFarm)
 	FarmLog_HUD_Line2N:SetText(perHour)
 	FarmLog_HUD_Line3N:SetText(total)
 	if pvpMode then 
 		local _, _, yesterdayHonor = GetPVPYesterdayStats()
-		local _, thisweekHonor = GetPVPThisWeekStats()
+		-- GetPVPThisWeekStats is not in the Forever client
+		local thisweekHonor = GetPVPThisWeekStats and select(2, GetPVPThisWeekStats()) or "--"
 		FarmLog_HUD_Line2:SetText("|cff"..TEXT_COLOR["honor"] .. L["honor/hour"])
 		FarmLog_HUD_Line3:SetText("|cff"..TEXT_COLOR["honor"] .. L["Honor"])
 		FarmLog_HUD_Line4N:SetText("|cffbbbbbb"..numberToString(yesterdayHonor))
@@ -2989,12 +3729,19 @@ function FarmLog_HUD:Refresh()
 		FarmLog_HUD_Line5N:SetText("|cffbbbbbb"..numberToString(thisweekHonor))
 		FarmLog_HUD_Line5:SetText("|cff"..TEXT_COLOR["honor"] .. L["This week"])
 	else 
+		local viewTotal = FLogVars.viewTotal
+		local allGold = GetSessionVar("gold", viewTotal) or 0
+		local questGold = GetSessionVar("questGold", viewTotal) or 0
 		FarmLog_HUD_Line2:SetText("|cff"..TEXT_COLOR["money"] .. L["Gold / Hour"])
 		FarmLog_HUD_Line3:SetText("|cff"..TEXT_COLOR["money"] .. L["Gold"])
-		FarmLog_HUD_Line4N:SetText("")
-		FarmLog_HUD_Line4:SetText("")
-		FarmLog_HUD_Line5N:SetText("")
-		FarmLog_HUD_Line5:SetText("")
+		FarmLog_HUD_Line4N:SetText(GetShortCoinTextureString(max(allGold - questGold, 0)))
+		FarmLog_HUD_Line4:SetText("|cff"..TEXT_COLOR["money"] .. L["Gold cash"])
+		FarmLog_HUD_Line5N:SetText(GetShortCoinTextureString(questGold))
+		FarmLog_HUD_Line5:SetText("|cff"..TEXT_COLOR["money"] .. L["Gold quest"])
+		FarmLog_HUD_Line6N:SetText("|cffffffff"..numberToString(CountLootedItems(viewTotal)))
+		FarmLog_HUD_Line6:SetText("|cff"..TEXT_COLOR["gathering"] .. L["Items looted"])
+		FarmLog_HUD_Line7N:SetText("|cffffffff"..numberToString(GetSessionVar("mobKills", viewTotal) or 0))
+		FarmLog_HUD_Line7:SetText("|cff"..TEXT_COLOR["mob"] .. L["Mobs killed"])
 	end 
 end 
 
@@ -3010,24 +3757,28 @@ function FarmLog_HUD:DressUp()
 	self:SetBackdropBorderColor(0, 0, 0, 1)
 	self:RegisterForDrag("LeftButton")
 
-	local textLabels = {FarmLog_HUD_Line1, FarmLog_HUD_Line2, FarmLog_HUD_Line3, FarmLog_HUD_Line4, FarmLog_HUD_Line5}
+	-- pvp: honor yesterday / this week; pve: gold cash / gold quest / items looted / mobs killed
+	local textLabels = {FarmLog_HUD_Line1, FarmLog_HUD_Line2, FarmLog_HUD_Line3, FarmLog_HUD_Line4, FarmLog_HUD_Line5, FarmLog_HUD_Line6, FarmLog_HUD_Line7}
+	local numberLabels = {FarmLog_HUD_Line1N, FarmLog_HUD_Line2N, FarmLog_HUD_Line3N, FarmLog_HUD_Line4N, FarmLog_HUD_Line5N, FarmLog_HUD_Line6N, FarmLog_HUD_Line7N}
+	local visibleLines = pvpMode and 5 or 7
 	local textMaxwidth = 0
-	local height = paddingX 
-	for _, label in ipairs(textLabels) do 
+	local height = paddingX
+	for i, label in ipairs(textLabels) do
 		label:ClearAllPoints()
 		label:SetFont(fontName, fontSize)
-		if label:GetStringWidth() > textMaxwidth then textMaxwidth = label:GetStringWidth() end 
-		height = height + label:GetStringHeight() + paddingY
-	end 
-	height = height - paddingY + paddingX
+		if i <= visibleLines then
+			if label:GetStringWidth() > textMaxwidth then textMaxwidth = label:GetStringWidth() end
+			height = height + label:GetStringHeight() + paddingY
+		end
+	end
+	height = height - paddingY + paddingX + 10 -- 10 for the separator
 
-	local numberLabels = {FarmLog_HUD_Line1N, FarmLog_HUD_Line2N, FarmLog_HUD_Line3N, FarmLog_HUD_Line4N, FarmLog_HUD_Line5N}
 	local numberMaxwidth = 0
-	for _, label in ipairs(numberLabels) do 
+	for i, label in ipairs(numberLabels) do
 		label:ClearAllPoints()
 		label:SetFont(fontName, fontSize)
-		if label:GetStringWidth() > numberMaxwidth then numberMaxwidth = label:GetStringWidth() end 
-	end 
+		if i <= visibleLines and label:GetStringWidth() > numberMaxwidth then numberMaxwidth = label:GetStringWidth() end
+	end
 	numberMaxwidth = max(numberMaxwidth + 5, 50)
 
 	for _, label in ipairs(numberLabels) do 
@@ -3045,32 +3796,47 @@ function FarmLog_HUD:DressUp()
 	FarmLog_HUD_Line3N:SetPoint("TOPLEFT", FarmLog_HUD_Line2N, "BOTTOMLEFT", 0, -paddingY)
 	FarmLog_HUD_Line3:SetPoint("TOPLEFT", FarmLog_HUD_Line3N, "TOPRIGHT", paddingX / 2, 0)
 
-	if pvpMode then 
-		height = height + 10
+	FarmLog_HUD_Sep:SetPoint("TOPLEFT", FarmLog_HUD_Line3N, "BOTTOMLEFT", 0, -3)
+	FarmLog_HUD_Sep:SetPoint("RIGHT", -paddingX, 0)
+	FarmLog_HUD_Sep:Show()
+	FarmLog_HUD_Line4N:SetPoint("TOPLEFT", FarmLog_HUD_Sep, "BOTTOMLEFT", 0, -paddingY)
+	FarmLog_HUD_Line4:SetPoint("TOPLEFT", FarmLog_HUD_Line4N, "TOPRIGHT", paddingX / 2, 0)
+	for i = 5, 7 do
+		numberLabels[i]:SetPoint("TOPLEFT", numberLabels[i - 1], "BOTTOMLEFT", 0, -paddingY)
+		textLabels[i]:SetPoint("TOPLEFT", numberLabels[i], "TOPRIGHT", paddingX / 2, 0)
+	end
+	for i = 4, 7 do
+		if i <= visibleLines then
+			numberLabels[i]:Show()
+			textLabels[i]:Show()
+		else
+			numberLabels[i]:Hide()
+			textLabels[i]:Hide()
+		end
+	end
 
-		FarmLog_HUD_Sep:SetPoint("TOPLEFT", FarmLog_HUD_Line3N, "BOTTOMLEFT", 0, -3)
-		FarmLog_HUD_Sep:SetPoint("RIGHT", -paddingX, 0)
-		FarmLog_HUD_Line4N:SetPoint("TOPLEFT", FarmLog_HUD_Sep, "BOTTOMLEFT", 0, -paddingY)
-		FarmLog_HUD_Line4:SetPoint("TOPLEFT", FarmLog_HUD_Line4N, "TOPRIGHT", paddingX / 2, 0)
-		FarmLog_HUD_Line5N:SetPoint("TOPLEFT", FarmLog_HUD_Line4N, "BOTTOMLEFT", 0, -paddingY)
-		FarmLog_HUD_Line5:SetPoint("TOPLEFT", FarmLog_HUD_Line5N, "TOPRIGHT", paddingX / 2, 0)
+	-- Start / Pause and Reset buttons along the bottom
+	local toggleBtn, resetBtn = FarmLog_HUD_ToggleButton, FarmLog_HUD_ResetButton
+	resetBtn.text:SetText(L["hud-reset"])
+	local btnWidth = resetBtn.text:GetStringWidth()
+	for _, key in ipairs({"hud-start", "hud-pause"}) do
+		toggleBtn.text:SetText(L[key])
+		btnWidth = max(btnWidth, toggleBtn.text:GetStringWidth())
+	end
+	toggleBtn.text:SetText(FLogVars.enabled and L["hud-pause"] or L["hud-start"])
+	btnWidth = btnWidth + 10
+	local btnHeight = 14
+	for _, btn in ipairs({toggleBtn, resetBtn}) do
+		btn:SetSize(btnWidth, btnHeight)
+		btn:ClearAllPoints()
+		FarmLog_SetTextButtonBackdropColor(btn, false)
+	end
+	toggleBtn:SetPoint("BOTTOMLEFT", paddingX, paddingX)
+	resetBtn:SetPoint("LEFT", toggleBtn, "RIGHT", 4, 0)
+	height = height + btnHeight + paddingY
 
-		FarmLog_HUD_Sep:Show()
-		FarmLog_HUD_Line4N:Show()
-		FarmLog_HUD_Line4:Show()
-		FarmLog_HUD_Line5N:Show()
-		FarmLog_HUD_Line5:Show()		
-	else 
-		height = height - 10
-
-		FarmLog_HUD_Sep:Hide()
-		FarmLog_HUD_Line4N:Hide()
-		FarmLog_HUD_Line4:Hide()
-		FarmLog_HUD_Line5N:Hide()
-		FarmLog_HUD_Line5:Hide()
-	end 
-
-	FarmLog_HUD:SetWidth(textMaxwidth + paddingX * 4 + numberMaxwidth)
+	local width = max(textMaxwidth + paddingX * 4 + numberMaxwidth, btnWidth * 2 + 4 + paddingX * 2)
+	FarmLog_HUD:SetWidth(width)
 	FarmLog_HUD:SetHeight(height)
 end 
 
@@ -3089,32 +3855,54 @@ end
 
 -- loot buttons
 
+-- hover colors of icon buttons (FarmLogIconButtonTemplate), by their "accent" key
+local BUTTON_ACCENT_COLORS = {
+	close = {1, 0.35, 0.3},
+	danger = {1, 0.45, 0.3},
+	add = {0.35, 1, 0.45},
+	pause = {1, 0.85, 0.3},
+}
+
 function FarmLog_SetTextButtonBackdropColor(btn, hovering)
-	if btn.disabled then 
+	-- the label is a FontString on text buttons, a Texture on icon buttons
+	local label = btn.label
+	local setColor = label.SetTextColor or label.SetVertexColor
+	local accent = btn.accent and BUTTON_ACCENT_COLORS[btn.accent]
+	local tint = btn.tint -- a button with its own background color (HUD Start / Pause)
+	if tint and not btn.disabled then
+		local k = hovering and 1.5 or 1
+		btn:SetBackdropColor(tint[1] * k, tint[2] * k, tint[3] * k, 0.85)
+		btn:SetBackdropBorderColor(1, 1, 1, hovering and 0.2 or 0.1)
+		setColor(label, 1, 1, 1, hovering and 1 or 0.9)
+	elseif btn.disabled then
 		btn:SetBackdropColor(0.3, 0.3, 0.3, 0.1)
 		btn:SetBackdropBorderColor(1, 1, 1, 0.08)
-		btn.label:SetTextColor(0.8, 0.8, 0.8, 0.5)
-	elseif hovering then 
-		if btn.selected then 
+		setColor(label, 0.8, 0.8, 0.8, 0.5)
+	elseif hovering then
+		if btn.selected then
 			btn:SetBackdropColor(0.4, 0.4, 0.4, 0.4)
 			btn:SetBackdropBorderColor(1, 1, 1, 0.25)
-			btn.label:SetTextColor(255/255, 238/255, 0/255, 1)
-		else 
+			setColor(label, 255/255, 238/255, 0/255, 1)
+		elseif accent then
+			btn:SetBackdropColor(accent[1] * 0.35, accent[2] * 0.35, accent[3] * 0.35, 0.5)
+			btn:SetBackdropBorderColor(1, 1, 1, 0.15)
+			setColor(label, accent[1], accent[2], accent[3], 1)
+		else
 			btn:SetBackdropColor(0.3, 0.3, 0.3, 0.2)
 			btn:SetBackdropBorderColor(1, 1, 1, 0.15)
-			btn.label:SetTextColor(0.8, 0.8, 0.8, 1)
-		end 
-	else 
-		if btn.selected then 
+			setColor(label, 1, 1, 1, 1)
+		end
+	else
+		if btn.selected then
 			btn:SetBackdropColor(0.4, 0.4, 0.4, 0.3)
 			btn:SetBackdropBorderColor(1, 1, 1, 0.2)
-			btn.label:SetTextColor(245/255, 233/255, 66/255, 1)
-		else 
+			setColor(label, 245/255, 233/255, 66/255, 1)
+		else
 			btn:SetBackdropColor(0, 0, 0, 0.4)
 			btn:SetBackdropBorderColor(1, 1, 1, 0.1)
-			btn.label:SetTextColor(0.8, 0.8, 0.8, 1)
-		end 
-	end 
+			setColor(label, 0.8, 0.8, 0.8, 1)
+		end
+	end
 end 
 
 function FarmLog_MainWindow_Buttons_SortAbcButton:Clicked() 
@@ -3226,17 +4014,36 @@ function FarmLog_MainWindow_SessionsButton:Clicked()
 	end 
 end 
 
-function FarmLog_MainWindow_ClearButton:Clicked()
-	if self.disabled then return end 
-	FarmLog:AskQuestion(L["clear-session-title"], L["clear-session-question"], function() 
+function FarmLog:AskClearSession()
+	self:AskQuestion(L["clear-session-title"], L["clear-session-question"], function()
 		FarmLog:ClearSession()
 		FarmLog_QuestionDialog:Hide()
-		if FLogVars.viewTotal then 
+		if FLogVars.viewTotal then
 			-- starting a new session will do nothing if current session isn't toggled
-			FarmLog_MainWindow_Buttons_ToggleCurrentButton:Clicked() 
-		end 
+			FarmLog_MainWindow_Buttons_ToggleCurrentButton:Clicked()
+		end
+		FarmLog_HUD:Refresh()
 	end)
-end 
+end
+
+function FarmLog_MainWindow_ClearButton:Clicked()
+	if self.disabled then return end
+	FarmLog:AskClearSession()
+end
+
+function FarmLog_HUD_ToggleButton:Clicked()
+	FarmLog:ToggleLogging()
+	FarmLog_HUD:Refresh()
+end
+
+function FarmLog_HUD_ResetButton:Clicked()
+	FarmLog:AskClearSession()
+end
+
+function FarmLog_MainWindow_PauseButton:Clicked()
+	FarmLog:ToggleLogging()
+	FarmLog_HUD:Refresh()
+end
 
 function FarmLog_MainWindow_NewSessionButton:Clicked()
 	if self.disabled then return end 
@@ -3357,7 +4164,12 @@ function FarmLog_MinimapButton:UpdateTooltipText()
 		goldPerHour = GetFarmVar("goldPerHour") or 0
 		xpPerHour = GetFarmVar("xpPerHour") or 0
 	end 
-	local text = "|cff5CC4ff" .. ADDON_NAME
+	local text = "|cff5CC4ff" .. DISPLAY_NAME
+	if FLogVars.enabled then
+		text = text .. "  |cff33dd55" .. L["status-on"]
+	else
+		text = text .. "  |cff999999" .. L["status-off"]
+	end
 	text = text .. "|r|nSession: " text = text .. sessionColor text = text .. FLogVars.currentFarm 
 	text = text .. "|r|nTime: " text = text .. sessionColor text = text .. secondsToClock(FarmLog:GetCurrentSessionTime()) 
 	if FLogGlobalVars.track.money and isPositive(goldPerHour) then
@@ -3453,11 +4265,7 @@ SlashCmdList.FARMLOG = function(msg)
 	local _, _, cmd, arg1 = string.find(msg, "([%w]+)%s*(.*)$")
 	if not cmd then
 		-- FarmLog:ToggleLogging()
-		if Settings and Settings.OpenToCategory then
-			Settings.OpenToCategory("FarmLog")
-		elseif InterfaceOptionsFrame_OpenToCategory then
-			InterfaceOptionsFrame_OpenToCategory(FarmLog.InterfacePanel)
-		end
+		FarmLog:OpenOptions()
 		if not FLogVars.enabled then
 			out("|cffff7722To resume session, right click the minimap button.")
 		end 
@@ -3473,7 +4281,7 @@ SlashCmdList.FARMLOG = function(msg)
 				out("Debug mode |cffff0000disabled")
 			end 
 		elseif "HELP" == cmd or "H" == cmd then 
-			out("Use FarmLog to track your grinding session yield. Options:")
+			out("Use Grindwise to track your grinding session yield. Options:")
 			out(" |cff00ff00/fl|r toggle logging on/off")
 			out(" |cff00ff00/fl s|r shows log window")
 			out(" |cff00ff00/fl w|r <session_name>|r switch to a different session")
@@ -3571,11 +4379,13 @@ SlashCmdList.FARMLOG = function(msg)
 			local mobName = GetUnitName("target")
 			out("Increasing kill count of |cff00ff99"..mobName)
 			IncreaseSessionDictVar("kills", mobName, 1)
+			IncreaseSessionVar("mobKills", 1)
 			FarmLog_MainWindow:Refresh() 
 		elseif  "DEC" == cmd then
 			local mobName = GetUnitName("target")
 			out("Increasing kill count of |cff00ff99"..mobName)
 			IncreaseSessionDictVar("kills", mobName, -1)
+			IncreaseSessionVar("mobKills", -1)
 			FarmLog_MainWindow:Refresh() 
 		elseif "ASI" == cmd then 
 			FLogGlobalVars.autoSwitchInstances = not FLogGlobalVars.autoSwitchInstances 

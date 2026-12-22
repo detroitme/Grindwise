@@ -40,28 +40,21 @@
   <Frame name="FarmLog" inherits="BackdropTemplate">
     <Scripts>
       <OnLoad>
-        self:RegisterEvent("UPDATE_BATTLEFIELD_STATUS")
-        self:RegisterEvent("PLAYER_LEVEL_UP")
-        self:RegisterEvent("ADDON_LOADED")
-        self:RegisterEvent("CHAT_MSG_LOOT")
-        self:RegisterEvent("LOOT_OPENED")
-        self:RegisterEvent("PLAYER_ENTERING_WORLD")
-        self:RegisterEvent("CHAT_MSG_COMBAT_XP_GAIN")
-        self:RegisterEvent("CHAT_MSG_COMBAT_HONOR_GAIN")
-        self:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-        self:RegisterEvent("CHAT_MSG_CURRENCY")
-        self:RegisterEvent("CHAT_MSG_MONEY")
-        self:RegisterEvent("CHAT_MSG_SKILL")
-        self:RegisterEvent("UNIT_SPELLCAST_SENT")
-        self:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
-        self:RegisterEvent("CHAT_MSG_COMBAT_FACTION_CHANGE")
-        self:RegisterEvent("CHAT_MSG_OPENING")
-        self:RegisterEvent("PLAYER_LOGOUT")
-        self:RegisterEvent("UPDATE_INSTANCE_INFO")
-        self:RegisterEvent("AUCTION_ITEM_LIST_UPDATE")
-        self:RegisterEvent("PLAYER_REGEN_DISABLED")
-        self:RegisterEvent("UI_ERROR_MESSAGE")
-        self:RegisterEvent("PLAYER_DEAD")
+        -- Forever: COMBAT_LOG_EVENT_UNFILTERED is closed to addons (kills come from PARTY_KILL),
+        -- and the old AUCTION_ITEM_LIST_UPDATE is replaced by REPLICATE_ITEM_LIST_UPDATE.
+        -- Events this client doesn't know are skipped instead of raising an error.
+        for _, event in ipairs({
+          "UPDATE_BATTLEFIELD_STATUS", "PLAYER_LEVEL_UP", "ADDON_LOADED", "CHAT_MSG_LOOT",
+          "LOOT_READY", "LOOT_OPENED", "LOOT_CLOSED", "PLAYER_ENTERING_WORLD", "CHAT_MSG_COMBAT_XP_GAIN", "CHAT_MSG_COMBAT_HONOR_GAIN",
+          "PARTY_KILL", "CHAT_MSG_CURRENCY", "CHAT_MSG_MONEY", "QUEST_TURNED_IN", "CHAT_MSG_SKILL",
+          "UNIT_SPELLCAST_SENT", "UNIT_SPELLCAST_SUCCEEDED", "CHAT_MSG_COMBAT_FACTION_CHANGE", "CHAT_MSG_OPENING",
+          "PLAYER_LOGOUT", "UPDATE_INSTANCE_INFO", "PLAYER_REGEN_DISABLED", "UI_ERROR_MESSAGE",
+          "PLAYER_DEAD", "PLAYER_TARGET_CHANGED", "UPDATE_MOUSEOVER_UNIT", "NAME_PLATE_UNIT_ADDED",
+          "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED",
+          C_AuctionHouse and C_AuctionHouse.ReplicateItems and "REPLICATE_ITEM_LIST_UPDATE" or "AUCTION_ITEM_LIST_UPDATE",
+        }) do
+          pcall(self.RegisterEvent, self, event)
+        end
       </OnLoad>
       <OnEvent>
         self:OnEvent(event, ...)
@@ -73,8 +66,81 @@
   </Frame>
 
   <!-- Templates -->
+  <!-- small square button with a white glyph, in the style of the text buttons (HUD, Gold, Kills...) -->
+  <Button name="FarmLogIconButtonTemplate" virtual="true" inherits="BackdropTemplate">
+    <Size x="14" y="14"/>
+    <Layers>
+      <Layer level="ARTWORK">
+        <Texture parentKey="icon">
+          <Size x="10" y="10"/>
+          <Anchors>
+            <Anchor point="CENTER"/>
+          </Anchors>
+        </Texture>
+      </Layer>
+    </Layers>
+    <Scripts>
+      <OnLoad>
+        self.label = self.icon
+        self.icon:SetTexture([[Interface\AddOns\FarmLog\assets\]] .. (self.iconFile or ""))
+        self.icon:SetVertexColor(0.8, 0.8, 0.8, 1)
+        self:SetBackdrop ({bgFile = [[Interface\AddOns\FarmLog\assets\background]], tile = true, tileSize = 16, insets = {left = 0, right = 0, top = 0, bottom = 0}})
+        self:SetBackdropColor(0, 0, 0, 0.4)
+      </OnLoad>
+      <OnEnter>
+        FarmLog_SetTextButtonBackdropColor(self, true)
+        if self.tooltipKey then
+          GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+          GameTooltip:SetText(FarmLog.L[self.tooltipKey])
+          GameTooltip:Show()
+        end
+      </OnEnter>
+      <OnLeave>
+        FarmLog_SetTextButtonBackdropColor(self, false)
+        GameTooltip_Hide()
+      </OnLeave>
+    </Scripts>
+  </Button>
 
-  <CheckButton name="FarmLogCheckButtonTemplate" virtual="true" inherits="InterfaceOptionsBaseCheckButtonTemplate">
+
+  <!-- small text button on the HUD (Start / Pause / Reset) -->
+  <Button name="FarmLogHUDButtonTemplate" virtual="true" inherits="BackdropTemplate">
+    <Size x="40" y="14"/>
+    <Layers>
+      <Layer level="ARTWORK">
+        <FontString parentKey="text" inherits="ChatFontNormal" font="FarmLogSmallFont">
+          <Color r="1" g="1" b="1"/>
+          <Anchors>
+            <Anchor point="CENTER"/>
+          </Anchors>
+        </FontString>
+      </Layer>
+    </Layers>
+    <Scripts>
+      <OnLoad>
+        self.label = self.text
+        self:SetBackdrop ({bgFile = [[Interface\AddOns\FarmLog\assets\background]], tile = true, tileSize = 16, insets = {left = 0, right = 0, top = 0, bottom = 0}})
+        self:SetBackdropColor(0, 0, 0, 0.4)
+      </OnLoad>
+      <OnEnter>
+        FarmLog_SetTextButtonBackdropColor(self, true)
+        if self.tooltipKey then
+          GameTooltip:SetOwner(self, "ANCHOR_TOP")
+          GameTooltip:SetText(FarmLog.L[self.tooltipKey])
+          GameTooltip:Show()
+        end
+      </OnEnter>
+      <OnLeave>
+        FarmLog_SetTextButtonBackdropColor(self, false)
+        GameTooltip_Hide()
+      </OnLeave>
+      <OnClick>
+        self:Clicked(button)
+      </OnClick>
+    </Scripts>
+  </Button>
+
+  <CheckButton name="FarmLogCheckButtonTemplate" virtual="true" inherits="OptionsBaseCheckButtonTemplate">
     <Layers>
       <Layer level="ARTWORK">
         <FontString name="$parentText" inherits="GameFontHighlightLeft" parentKey="Text">
@@ -275,40 +341,23 @@
 
   <Button name="FarmLog_MinimapButton" parent="Minimap" frameStrata="LOW" enableMouse="true" movable="true">
     <Size>
-      <AbsDimension x="31" y="31"/>
+      <AbsDimension x="32" y="32"/>
     </Size>
-    <HighlightTexture file="Interface\Minimap\UI-Minimap-ZoomButton-Highlight" alphaMode="ADD" />
     <Anchors>
       <Anchor point="RIGHT" relativeTo="Minimap" relativePoint="LEFT" />
     </Anchors>
     <Layers>
-      <Layer level="BACKGROUND">
-        <Texture name="FarmLog_MinimapButtonIcon" file="Interface\AddOns\FarmLog\assets\FarmLogIconOFF">
-          <Anchors>
-            <Anchor point="TOPLEFT">
-              <Offset>
-                <AbsDimension x="6" y="-6"/>
-              </Offset>
-            </Anchor>
-            <Anchor point="BOTTOMRIGHT">
-              <Offset>
-                <AbsDimension x="-6" y="6"/>
-              </Offset>
-            </Anchor>
-          </Anchors>
-        </Texture>
-      </Layer>
-      <Layer level="OVERLAY">
-        <Texture name="FarmLog_MinimapButtonOverlay" file="Interface\Minimap\MiniMap-TrackingBorder">
-          <Size>
-            <AbsDimension x="53" y="53"/>
-          </Size>
-          <Anchors>
-            <Anchor point="TOPLEFT" />
-          </Anchors>
-        </Texture>
+      <Layer level="ARTWORK">
+        <!-- round badge: gold coins + green ring when logging, gray when paused -->
+        <Texture name="FarmLog_MinimapButtonIcon" file="Interface\AddOns\FarmLog\assets\FarmLogIconOFF" setAllPoints="true"/>
       </Layer>
     </Layers>
+    <HighlightTexture file="Interface\Minimap\UI-Minimap-ZoomButton-Highlight" alphaMode="ADD">
+      <Anchors>
+        <Anchor point="TOPLEFT" x="1" y="-1"/>
+        <Anchor point="BOTTOMRIGHT" x="-1" y="1"/>
+      </Anchors>
+    </HighlightTexture>
     <Scripts>
       <OnLoad>
 				self:RegisterForClicks("LeftButtonUp", "RightButtonUp")
@@ -483,6 +532,17 @@
       </OnDragStop>
     </Scripts>
     <Frames>
+      <Button name="$parent_ToggleButton" inherits="FarmLogHUDButtonTemplate">
+        <KeyValues>
+          <KeyValue key="tooltipKey" value="hud-toggle-help" type="string"/>
+        </KeyValues>
+      </Button>
+      <Button name="$parent_ResetButton" inherits="FarmLogHUDButtonTemplate">
+        <KeyValues>
+          <KeyValue key="tooltipKey" value="clear-session-help" type="string"/>
+          <KeyValue key="accent" value="danger" type="string"/>
+        </KeyValues>
+      </Button>
     </Frames>
 
     <Layers>
@@ -492,11 +552,15 @@
         <FontString name="$parent_Line3" inherits="ChatFontNormal" font="FarmLogFont" justifyH="LEFT" wordwrap="false" text="Line3" />
         <FontString name="$parent_Line4" inherits="ChatFontNormal" font="FarmLogFont" justifyH="LEFT" wordwrap="false" text="Line4" />
         <FontString name="$parent_Line5" inherits="ChatFontNormal" font="FarmLogFont" justifyH="LEFT" wordwrap="false" text="Line5" />
+        <FontString name="$parent_Line6" inherits="ChatFontNormal" font="FarmLogFont" justifyH="LEFT" wordwrap="false" text="Line6" />
+        <FontString name="$parent_Line7" inherits="ChatFontNormal" font="FarmLogFont" justifyH="LEFT" wordwrap="false" text="Line7" />
         <FontString name="$parent_Line1N" inherits="ChatFontNormal" font="FarmLogFont" justifyH="RIGHT" wordwrap="false" text="7323" />
         <FontString name="$parent_Line2N" inherits="ChatFontNormal" font="FarmLogFont" justifyH="RIGHT" wordwrap="false" text="337" />
         <FontString name="$parent_Line3N" inherits="ChatFontNormal" font="FarmLogFont" justifyH="RIGHT" wordwrap="false" text="4462" />
         <FontString name="$parent_Line4N" inherits="ChatFontNormal" font="FarmLogFont" justifyH="RIGHT" wordwrap="false" text="7323" />
         <FontString name="$parent_Line5N" inherits="ChatFontNormal" font="FarmLogFont" justifyH="RIGHT" wordwrap="false" text="337" />
+        <FontString name="$parent_Line6N" inherits="ChatFontNormal" font="FarmLogFont" justifyH="RIGHT" wordwrap="false" text="0" />
+        <FontString name="$parent_Line7N" inherits="ChatFontNormal" font="FarmLogFont" justifyH="RIGHT" wordwrap="false" text="0" />
         <Texture name="$parent_Sep" file="Interface\AddOns\FarmLog\assets\ThinBlackLine">
           <Size x="100" y="4"/>
         </Texture>
@@ -537,16 +601,14 @@
 
     <Frames>
 
-      <Button name="$parent_CloseButton" inherits="UIPanelCloseButton">
-        <Size>
-          <AbsDimension x="26" y="26"/>
-        </Size>
+      <Button name="$parent_CloseButton" inherits="FarmLogIconButtonTemplate">
+        <KeyValues>
+          <KeyValue key="iconFile" value="IconClose" type="string"/>
+          <KeyValue key="tooltipKey" value="close-help" type="string"/>
+          <KeyValue key="accent" value="close" type="string"/>
+        </KeyValues>
         <Anchors>
-          <Anchor point="TOPRIGHT">
-            <Offset>
-              <AbsDimension x="2" y="2"/>
-            </Offset>
-          </Anchor>
+          <Anchor point="TOPRIGHT" x="-4" y="-4"/>
         </Anchors>
         <Scripts>
           <OnClick>
@@ -560,7 +622,7 @@
           <AbsDimension x="28" y="14"/>
         </Size>
         <Anchors>
-          <Anchor point="TOPRIGHT" relativeTo="$parent_CloseButton" relativePoint="TOPLEFT" x="0" y="-6" />
+          <Anchor point="TOPRIGHT" relativeTo="$parent_CloseButton" relativePoint="TOPLEFT" x="-4" y="0" />
         </Anchors>
         <Layers>
           <Layer level="ARTWORK">
@@ -594,132 +656,69 @@
         </Scripts>
       </Button>      <!--$parent_ToggleHUDButton-->
 
-      <Button name="$parent_SessionsButton" inherits="BackdropTemplate">
-        <Size>
-          <AbsDimension x="14" y="14"/>
-        </Size>
+      <Button name="$parent_SessionsButton" inherits="FarmLogIconButtonTemplate">
+        <KeyValues>
+          <KeyValue key="iconFile" value="IconList" type="string"/>
+          <KeyValue key="tooltipKey" value="farms-button-help" type="string"/>
+        </KeyValues>
         <Anchors>
-          <Anchor point="TOPLEFT">
-            <Offset>
-              <AbsDimension x="4" y="-4"/>
-            </Offset>
-          </Anchor>
+          <Anchor point="TOPLEFT" x="4" y="-4"/>
         </Anchors>
-        <Layers>
-          <Layer level="ARTWORK">
-            <FontString name="$parent_Text" inherits="ChatFontNormal" font="FarmLogSmallFont" text="F">
-              <Color r="1" g="1" b="1"/>
-              <Anchors>
-                <Anchor point="CENTER" />
-              </Anchors>
-            </FontString>
-          </Layer>
-        </Layers>
         <Scripts>
-          <OnLoad>
-            self.label = FarmLog_MainWindow_SessionsButton_Text
-            self:SetBackdrop ({bgFile = [[Interface\AddOns\FarmLog\assets\background]], tile = true, tileSize = 16, insets = {left = 0, right = 0, top = 0, bottom = 0}})
-          </OnLoad>
-          <OnEnter>
-            FarmLog_SetTextButtonBackdropColor(self, true)
-            GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-	          GameTooltip:SetText(FarmLog.L["farms-button-help"])
-	          GameTooltip:Show()
-          </OnEnter>
-          <OnLeave>
-            FarmLog_SetTextButtonBackdropColor(self, false)
-          	GameTooltip_Hide();
-          </OnLeave>
           <OnClick>
             self:Clicked()
           </OnClick>
         </Scripts>
       </Button>      <!--$parent_SessionsButton-->
 
-      <Button name="$parent_ClearButton" inherits="BackdropTemplate">
-        <Size>
-          <AbsDimension x="14" y="14"/>
-        </Size>
+      <!-- Start / Pause: icon and tooltip are set by FarmLog_MainWindow:UpdatePauseButton() -->
+      <Button name="$parent_PauseButton" inherits="FarmLogIconButtonTemplate">
+        <KeyValues>
+          <KeyValue key="iconFile" value="IconPlay" type="string"/>
+          <KeyValue key="tooltipKey" value="start-session-help" type="string"/>
+          <KeyValue key="accent" value="add" type="string"/>
+        </KeyValues>
         <Anchors>
-          <Anchor point="TOPLEFT" relativeTo="$parent_SessionsButton" relativePoint="TOPRIGHT">
-            <Offset>
-              <AbsDimension x="4" y="0"/>
-            </Offset>
-          </Anchor>
+          <Anchor point="TOPLEFT" relativeTo="$parent_SessionsButton" relativePoint="TOPRIGHT" x="3" y="0"/>
         </Anchors>
-        <Layers>
-          <Layer level="ARTWORK">
-            <FontString name="$parent_Text" inherits="ChatFontNormal" font="FarmLogSmallFont" text="C">
-              <Color r="1" g="1" b="1"/>
-              <Anchors>
-                <Anchor point="CENTER" />
-              </Anchors>
-            </FontString>
-          </Layer>
-        </Layers>
         <Scripts>
-          <OnLoad>
-            self.label = FarmLog_MainWindow_ClearButton_Text
-            self:SetBackdrop ({bgFile = [[Interface\AddOns\FarmLog\assets\background]], tile = true, tileSize = 16, insets = {left = 0, right = 0, top = 0, bottom = 0}})
-          </OnLoad>
-          <OnEnter>
-            FarmLog_SetTextButtonBackdropColor(self, true)
-            GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-	          GameTooltip:SetText(FarmLog.L["clear-session-help"])
-	          GameTooltip:Show()
-          </OnEnter>
-          <OnLeave>
-            FarmLog_SetTextButtonBackdropColor(self, false)
-          	GameTooltip_Hide();
-          </OnLeave>
           <OnClick>
             self:Clicked()
           </OnClick>
         </Scripts>
-      </Button>      <!--$parent_ClearButton-->
+      </Button>      <!--$parent_PauseButton-->
 
-
-      <Button name="$parent_NewSessionButton" inherits="BackdropTemplate">
-        <Size>
-          <AbsDimension x="14" y="14"/>
-        </Size>
+      <Button name="$parent_NewSessionButton" inherits="FarmLogIconButtonTemplate">
+        <KeyValues>
+          <KeyValue key="iconFile" value="IconPlus" type="string"/>
+          <KeyValue key="tooltipKey" value="new-session-help" type="string"/>
+          <KeyValue key="accent" value="add" type="string"/>
+        </KeyValues>
         <Anchors>
-          <Anchor point="TOPLEFT" relativeTo="$parent_ClearButton" relativePoint="TOPRIGHT">
-            <Offset>
-              <AbsDimension x="4" y="0"/>
-            </Offset>
-          </Anchor>
+          <Anchor point="TOPLEFT" relativeTo="$parent_PauseButton" relativePoint="TOPRIGHT" x="3" y="0"/>
         </Anchors>
-        <Layers>
-          <Layer level="ARTWORK">
-            <FontString name="$parent_Text" inherits="ChatFontNormal" font="FarmLogSmallFont" text="+">
-              <Color r="1" g="1" b="1"/>
-              <Anchors>
-                <Anchor point="CENTER" />
-              </Anchors>
-            </FontString>
-          </Layer>
-        </Layers>
         <Scripts>
-          <OnLoad>
-            self.label = FarmLog_MainWindow_NewSessionButton_Text
-            self:SetBackdrop ({bgFile = [[Interface\AddOns\FarmLog\assets\background]], tile = true, tileSize = 16, insets = {left = 0, right = 0, top = 0, bottom = 0}})
-          </OnLoad>
-          <OnEnter>
-            FarmLog_SetTextButtonBackdropColor(self, true)
-            GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-	          GameTooltip:SetText(FarmLog.L["new-session-help"])
-	          GameTooltip:Show()
-          </OnEnter>
-          <OnLeave>
-            FarmLog_SetTextButtonBackdropColor(self, false)
-          	GameTooltip_Hide();
-          </OnLeave>
           <OnClick>
             self:Clicked()
           </OnClick>
         </Scripts>
       </Button>      <!--$parent_NewSessionButton-->
+
+      <Button name="$parent_ClearButton" inherits="FarmLogIconButtonTemplate">
+        <KeyValues>
+          <KeyValue key="iconFile" value="IconTrash" type="string"/>
+          <KeyValue key="tooltipKey" value="clear-session-help" type="string"/>
+          <KeyValue key="accent" value="danger" type="string"/>
+        </KeyValues>
+        <Anchors>
+          <Anchor point="TOPLEFT" relativeTo="$parent_NewSessionButton" relativePoint="TOPRIGHT" x="3" y="0"/>
+        </Anchors>
+        <Scripts>
+          <OnClick>
+            self:Clicked()
+          </OnClick>
+        </Scripts>
+      </Button>      <!--$parent_ClearButton-->
 
       <Frame name="$parent_Title" enableMouse="true" movable="true" resizable="true" inherits="BackdropTemplate">
         <Size>
@@ -754,7 +753,7 @@
         </Scripts>
         <Layers>
           <Layer level="BACKGROUND">
-            <FontString name="$parent_Text" inherits="ChatFontNormal" font="FarmLogFont" text="FarmLog">
+            <FontString name="$parent_Text" inherits="ChatFontNormal" font="FarmLogFont" text="Grindwise">
               <Color r="0.3" g="0.7" b="1"/>
               <Anchors>
                 <Anchor point="CENTER" />
@@ -1160,16 +1159,14 @@
 
     <Frames>
 
-      <Button name="$parent_CloseButton" inherits="UIPanelCloseButton">
-        <Size>
-          <AbsDimension x="26" y="26"/>
-        </Size>
+      <Button name="$parent_CloseButton" inherits="FarmLogIconButtonTemplate">
+        <KeyValues>
+          <KeyValue key="iconFile" value="IconClose" type="string"/>
+          <KeyValue key="tooltipKey" value="close-help" type="string"/>
+          <KeyValue key="accent" value="close" type="string"/>
+        </KeyValues>
         <Anchors>
-          <Anchor point="TOPRIGHT">
-            <Offset>
-              <AbsDimension x="1" y="1"/>
-            </Offset>
-          </Anchor>
+          <Anchor point="TOPRIGHT" x="-4" y="-4"/>
         </Anchors>
         <Scripts>
           <OnClick>
@@ -1358,38 +1355,16 @@
             </Scripts>
           </Button>          <!--$parent_SortAbcButton-->
 
-          <Button name="$parent_NewFarmButton" inherits="BackdropTemplate">
-            <Size>
-              <AbsDimension x="14" y="14"/>
-            </Size>
+          <Button name="$parent_NewFarmButton" inherits="FarmLogIconButtonTemplate">
+            <KeyValues>
+              <KeyValue key="iconFile" value="IconPlus" type="string"/>
+              <KeyValue key="tooltipKey" value="new-farm-help" type="string"/>
+              <KeyValue key="accent" value="add" type="string"/>
+            </KeyValues>
             <Anchors>
               <Anchor point="TOPRIGHT" relativeTo="$parent_SortAbcButton" relativePoint="TOPLEFT" x="-6" y="0" />
             </Anchors>
-            <Layers>
-              <Layer level="ARTWORK">
-                <FontString name="$parent_Text" inherits="ChatFontNormal" font="FarmLogSmallFont" text="+">
-                  <Color r="0" g="1" b="0"/>
-                  <Anchors>
-                    <Anchor point="CENTER" />
-                  </Anchors>
-                </FontString>
-              </Layer>
-            </Layers>
             <Scripts>
-              <OnLoad>
-                self:SetBackdrop ({bgFile = [[Interface\AddOns\FarmLog\assets\background]], tile = true, tileSize = 16, insets = {left = 0, right = 0, top = 0, bottom = 0}})
-                self.label = FarmLog_SessionsWindow_Buttons_NewFarmButton_Text
-              </OnLoad>
-              <OnEnter>
-                FarmLog_SetTextButtonBackdropColor(self, true)
-                GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-                GameTooltip:SetText(FarmLog.L["new-farm-help"])
-                GameTooltip:Show()
-              </OnEnter>
-              <OnLeave>
-                FarmLog_SetTextButtonBackdropColor(self, false)
-              	GameTooltip_Hide();
-              </OnLeave>
               <OnClick>
                 self:Clicked()
               </OnClick>
@@ -1516,16 +1491,14 @@
 
     <Frames>
 
-      <Button name="$parent_CloseButton" inherits="UIPanelCloseButton">
-        <Size>
-          <AbsDimension x="26" y="26"/>
-        </Size>
+      <Button name="$parent_CloseButton" inherits="FarmLogIconButtonTemplate">
+        <KeyValues>
+          <KeyValue key="iconFile" value="IconClose" type="string"/>
+          <KeyValue key="tooltipKey" value="close-help" type="string"/>
+          <KeyValue key="accent" value="close" type="string"/>
+        </KeyValues>
         <Anchors>
-          <Anchor point="TOPRIGHT">
-            <Offset>
-              <AbsDimension x="1" y="1"/>
-            </Offset>
-          </Anchor>
+          <Anchor point="TOPRIGHT" x="-4" y="-4"/>
         </Anchors>
         <Scripts>
           <OnClick>

@@ -46,10 +46,20 @@ end
 -- Build Options UI
 ------------------------------------------------
 
-local InterfacePanel = CreatePanelFrame("FarmLogInterfacePanel", "FarmLog")
-local category = Settings.RegisterCanvasLayoutCategory(InterfacePanel, "FarmLog")
+local InterfacePanel = CreatePanelFrame("FarmLogInterfacePanel", "Grindwise")
+local category = Settings.RegisterCanvasLayoutCategory(InterfacePanel, "Grindwise")
 Settings.RegisterAddOnCategory(category)
 FarmLog.InterfacePanel = InterfacePanel
+FarmLog.SettingsCategory = category
+
+-- Settings.OpenToCategory takes the category's ID on the modern client (Forever included)
+function FarmLog:OpenOptions()
+	if Settings and Settings.OpenToCategory then
+		Settings.OpenToCategory(category:GetID())
+	elseif InterfaceOptionsFrame_OpenToCategory then
+		InterfaceOptionsFrame_OpenToCategory(InterfacePanel)
+	end
+end
 
 local SharedMedia = LibStub:GetLibrary ("LibSharedMedia-3.0")
 local panel = InterfacePanel
@@ -163,6 +173,11 @@ mfpanel.PricesCategoryTitle = mfpanel:CreateFontString(nil, 'ARTWORK', 'GameFont
 mfpanel.PricesCategoryTitle:SetFont(font, 16)
 mfpanel.PricesCategoryTitle:SetText(L["Prices"])
 mfpanel.PricesCategoryTitle:SetPoint("TOPLEFT", mfpanel.ShowBlackLotusTimer, "BOTTOMLEFT", 0, -20)
+
+-- which auction addon prices come from (white+ items; gray items are always worth their vendor price)
+mfpanel.PriceSourceInfo = mfpanel:CreateFontString(nil, 'ARTWORK', 'GameFontHighlightSmall')
+mfpanel.PriceSourceInfo:SetPoint("LEFT", mfpanel.PricesCategoryTitle, "RIGHT", 12, 0)
+mfpanel.PriceSourceInfo:SetJustifyH("LEFT")
 
 mfpanel.AHMinQuality = mfpanel:CreateFontString(nil, 'ARTWORK', 'GameFontNormal')
 mfpanel.AHMinQuality:SetPoint("TOPLEFT", mfpanel.PricesCategoryTitle, "BOTTOMLEFT", 0, -12)
@@ -387,4 +402,5 @@ function InterfacePanel:AddonLoaded()
 
 	UIDropDownMenu_SetText(InterfacePanel.MainFrame.AHMinQualityDropdown, L["ah-quality-"..FLogGlobalVars.ahMinQuality])
 	UIDropDownMenu_SetText(InterfacePanel.MainFrame.TSMPriceSourceDropdown, TSM_PRICE_SOURCES["tsm-price-source-"..FLogGlobalVars.tsmPriceSource])
+	InterfacePanel.MainFrame.PriceSourceInfo:SetText(string.format(L["price-source-info"], FarmLog:GetAuctionPriceAddon() or L["price-source-scan"]))
 end 

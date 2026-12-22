@@ -102,6 +102,8 @@ function GetPattern(pattern)
 end
 
 function FLogDeformat(text, pattern)
+    -- a global string missing from this client, or chat text the client keeps secret
+    if type(pattern) ~= "string" or type(text) ~= "string" then return end
     local func = cache[pattern]
     if not func then
         func = GetPattern(pattern)
